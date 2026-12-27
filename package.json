@@ -2,6 +2,14 @@
   "name": "duckdb-typescript",
   "version": "0.1.0",
   "description": "Embedded analytical SQL in TypeScript with DuckDB syntax, Arrow batches, transactions and local files.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/duckdb-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/duckdb-typescript",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/duckdb-typescript/issues"
+  },
   "type": "module",
   "license": "Apache-2.0",
   "engines": { "node": ">=22.18" },
