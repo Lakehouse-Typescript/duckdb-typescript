@@ -1,0 +1,282 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DataType, DuckDB, DuckDBError, DuckDBInstance, open, udf } from 'duckdb-typescript';
+
+test('COLUMNS expands over live fields and names aggregates with capture groups', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.register('orders', [{ id: 1, priceNet: 8, priceGross: 10 }, { id: 2, priceNet: 10, priceGross: 12 }]);
+  const totals = await db.prepare('SELECT sum(COLUMNS(?)) AS "total\\1" FROM orders');
+  t.after(() => totals.close());
+  assert.deepEqual(await totals.get(['^price(.*)']), { totalNet: 18, totalGross: 22 });
+  assert.deepEqual(await db.get('SELECT COLUMNS(* EXCLUDE id) FROM orders WHERE id = 2'), { priceNet: 10, priceGross: 12 });
+  await assert.rejects(totals.get(['^missing(.*)']), { code: 'BINDER' });
+  await assert.rejects(db.query("SELECT COLUMNS(['unknown']) FROM orders"), { code: 'BINDER' });
+  await assert.rejects(db.query("SELECT COLUMNS('[') FROM orders"), { code: 'BINDER' });
+});
+
+test('percentage limits bind parameters, stream in order and round down before offset', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  const statement = await db.prepare('FROM range(?) ORDER BY range DESC LIMIT ?% OFFSET ?');
+  t.after(() => statement.close());
+  assert.deepEqual(await statement.all([7,50,2]), [{ range: 4 }, { range: 3 }, { range: 2 }]);
+  assert.deepEqual(await statement.all([0,100,0]), []);
+  await assert.rejects(statement.all([10,120,0]), { code: 'BINDER' });
+  assert.deepEqual(await Array.fromAsync(db.stream('FROM range(9) LIMIT 25%')), [{ range: 0 }, { range: 1 }]);
+});
+
+test('mixed-case fields keep their spelling across registrations, SQL and aliases', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.register('sales', [{ userId: 1, TotalPaid: 10 }, { userId: 2, TotalPaid: 20 }]);
+  assert.deepEqual(await db.all('SELECT userid, totalPaid FROM sales ORDER BY "USERID"'), [
+    { userId: 1, TotalPaid: 10 }, { userId: 2, TotalPaid: 20 },
+  ]);
+  assert.deepEqual(await db.get('SELECT sum(totalpaid) AS totalPaid FROM sales'), { totalPaid: 30 });
+  assert.deepEqual(await db.get("SELECT 'x' AS userId, upper(userID) AS userCode"), { userId: 'x', userCode: 'X' });
+  await db.exec('CREATE TABLE orders(orderId INT PRIMARY KEY, Amount INT); INSERT INTO orders(orderid,amount) VALUES (7,3)');
+  assert.deepEqual(await db.get('UPDATE orders SET amount=10 WHERE ORDERID=7 RETURNING *'), { orderId: 7, Amount: 10 });
+  assert.deepEqual(await db.get('INSERT INTO orders BY NAME SELECT 5 AS AMOUNT, 8 AS orderid RETURNING *'),
+    { orderId: 8, Amount: 5 });
+  await assert.rejects(db.exec('CREATE TABLE dup(id INT, ID INT)'), { code: 'CATALOG' });
+});
+
+test('prepared PIVOT discovers data keys on each execution and quotes them as identifiers', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE counts(userId INT, metric VARCHAR, n INT)');
+  await db.append('counts', [{ userId: 1, metric: 'a"b', n: 4 }, { userId: 2, metric: "isn't", n: 3 }]);
+  const query = await db.prepare('PIVOT (FROM counts WHERE n>?) ON metric USING sum(n) GROUP BY userId ORDER BY userId');
+  assert.deepEqual(await query.all([3]), [{ userId: 1, 'a"b': 4 }]);
+  assert.deepEqual(await query.all([2]), [{ userId: 1, 'a"b': 4, "isn't": null }, { userId: 2, 'a"b': null, "isn't": 3 }]);
+});
+
+test('invalid settings leave the connection usable and interrupt stops a paused row stream', async t => {
+  await assert.rejects(open(':memory:', { threads: 0 }), DuckDBError);
+  const db = await open();
+  t.after(() => db.close());
+  for (const sql of ["SET memory_limit='bad'", "SET timezone='Fake/Zone'", 'SET threads=100000']) {
+    await assert.rejects(db.exec(sql), DuckDBError);
+    assert.deepEqual(await db.get('SELECT 42 AS v'), { v: 42 });
+  }
+  const iterator = db.stream('FROM range(100)');
+  await iterator.next();
+  db.interrupt();
+  await assert.rejects(iterator.next(), { code: 'INTERRUPTED' });
+  assert.deepEqual(await db.get('SELECT 42 AS v'), { v: 42 });
+});
+
+test('parameters bind in SQL order and keep SQL text separate from values', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  const input = "O'Brien'); DROP TABLE people; --";
+  await db.exec('CREATE TABLE people(id INT, name VARCHAR)');
+  await db.sql`INSERT INTO people VALUES (${1}, ${input})`;
+  assert.deepEqual(await db.get('SELECT * FROM people WHERE name = $name', { name: input }), { id: 1, name: input });
+  assert.deepEqual(await db.get('SELECT $2 AS b, $1 AS a, $2 AS c', [1, 2]), { b: 2, a: 1, c: 2 });
+  assert.deepEqual(await db.get("SELECT '?' AS a, ? AS b, ? AS c -- ?\n", ['x', 3]), { a: '?', b: 'x', c: 3 });
+  assert.deepEqual(await db.get('SELECT ? AS x FROM (SELECT ? AS i) t WHERE i=?', ['x', 7, 7]), { x: 'x' });
+  for (const [sql, args] of [['SELECT ?', []], ['SELECT 1', [2]], ['SELECT $n', { x: 1 }],
+    ['SELECT ?, $1', [1]], ['SELECT 1; SELECT ?', [2]], ['SELECT ?', [undefined]], ['SELECT ?', [2 ** 53]]])
+    await assert.rejects(db.query(sql, args), { code: 'PARAMETER' });
+});
+
+test('scripts understand quotes, nested comments, empty statements and dollar strings', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  assert.deepEqual(await db.all(";; SELECT ';'';'; /* ; /* ? */ */ SELECT $a$;?'$a$ AS v; -- ;"), [{ v: ";?'" }]);
+  assert.deepEqual(await db.all(' -- empty script'), []);
+  await assert.rejects(db.query("select 'unfinished"), { code: 'PARSER' });
+  await assert.rejects(db.query('/* unfinished'), { code: 'PARSER' });
+  await assert.rejects(db.query('create table t(x integer); insert into t values(1); select * from missing; insert into t values(2)'));
+  assert.deepEqual(await db.all('FROM t'), [{ x: 1 }]);
+});
+
+test('prepared statements rebind to the current snapshot and close independently', async t => {
+  const db = await DuckDBInstance.create();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE items(id INTEGER PRIMARY KEY, label VARCHAR)');
+  const insert = await db.prepare('INSERT INTO items VALUES (?, ?)');
+  t.after(() => insert.close());
+  const find = await db.prepare('FROM items WHERE id = $id');
+  t.after(() => find.close());
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await insert.run([i, 'n' + i])).rowsChanged, 1);
+    assert.deepEqual(await find.get({ id: i }), { id: i, label: 'n' + i });
+  }
+  await assert.rejects(insert.query([5]), { code: 'PARAMETER' });
+  assert.equal(await find.get({ id: 8 }), undefined);
+  await find.close();
+  await assert.rejects(find.get({ id: 1 }), { code: 'CLOSED' });
+  assert.equal((await db.get('SELECT count(*) AS n FROM items')).n, 5);
+});
+
+test('lossless row conversions, JSON, result metadata, duplicate and special names', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  const id = 9223372036854775807n, date = new Date('2026-01-01T12:34:56.789Z'), bytes = Uint8Array.of(0, 255);
+  const r = await db.runAndReadAll('SELECT ? AS id, ? AS d, ? AS b, ? AS l, ? AS s, 1234.500::DECIMAL(12,3) AS amount',
+    [id, date, bytes, [1, 2, null], { a: true, b: 'x' }]);
+  assert.equal(r.rowCount, 1);
+  assert.equal(r.columnCount, 6);
+  assert.equal(r.columnTypes()[0], 'BIGINT');
+  assert.deepEqual(r.columnNames(), ['id', 'd', 'b', 'l', 's', 'amount']);
+  assert.deepEqual(r.getRowsJS()[0], [id, date, bytes, [1, 2, null], { a: true, b: 'x' }, '1234.500']);
+  assert.deepEqual(r.getRowsJson()[0], [String(id), date.toISOString(), 'AP8=', [1, 2, null], { a: true, b: 'x' }, '1234.500']);
+  assert.deepEqual(JSON.parse(JSON.stringify(r)), r.getRowObjectsJson());
+  assert.deepEqual([...r], r.getRowObjectsJS());
+  const special = await db.get('SELECT 1 AS a, 2 AS a, 3 AS "__proto__"');
+  assert.deepEqual(special, { a: 1, 'a:1': 2, ['__proto__']: 3 });
+  assert.equal(Object.getPrototypeOf(special), Object.prototype);
+  assert.equal((await db.query('SELECT 1 AS n WHERE false')).columns[0].name, 'n');
+});
+
+test('duplicate aliases skip existing suffixes and preserve every projected value', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  const names = ['a', 'a:1', 'a', 'a', 'a:1', 'a:3', ...Array(200).fill('a')];
+  const fields = names.map((name, i) => i + ' AS "' + name + '"');
+  const result = await db.query('SELECT ' + fields.join(', '));
+  assert.deepEqual(result.columnNames().slice(0, 7), ['a', 'a:1', 'a:2', 'a:3', 'a:1:1', 'a:3:1', 'a:4']);
+  assert.equal(result.columnNames().at(-1), 'a:203');
+  assert.deepEqual(result.getRowsJS(), [names.map((_, i) => i)]);
+});
+
+test('explicit row conversion modes', async t => {
+  const db = await open(':memory:', { integers: 'bigint', dates: 'string', decimals: 'number' });
+  t.after(() => db.close());
+  assert.deepEqual(await db.get("SELECT 42::BIGINT AS n, 1.25 AS price, DATE '2026-01-01' AS d"),
+    { n: 42n, price: 1.25, d: '2026-01-01' });
+  await db.exec('create table t(i int)');
+  assert.deepEqual(await db.get('insert into t values(3)'), { Count: 1n });
+});
+
+test('catalog, defaults, constraints, update, delete, truncate and schema-qualified names', async t => {
+  const db = await DuckDB.open();
+  t.after(() => db.close());
+  await db.exec(`CREATE SCHEMA demo;
+    CREATE TABLE demo.people(id INT PRIMARY KEY, email TEXT UNIQUE, flag BOOLEAN NOT NULL DEFAULT TRUE);
+    INSERT INTO demo.people (id,email) VALUES (1,'a'), (2,NULL), (3,NULL)`);
+  const attempt = [
+    "INSERT INTO demo.people (id,email) VALUES (4,'b'),(1,'x')",
+    "INSERT INTO demo.people (id,email) VALUES (NULL,'z')",
+    'UPDATE demo.people SET flag = NULL WHERE id=1',
+    "UPDATE demo.people SET email='a' WHERE id=2",
+    'UPDATE demo.people SET id=1 WHERE id=2',
+  ];
+  for (const sql of attempt) await assert.rejects(db.exec(sql), { code: 'CONSTRAINT' });
+  assert.deepEqual(await db.all('FROM demo.people ORDER BY id'), [
+    { id: 1, email: 'a', flag: true }, { id: 2, email: null, flag: true }, { id: 3, email: null, flag: true },
+  ]);
+  assert.equal((await db.run('DELETE FROM demo.people WHERE id>1')).rowsChanged, 2);
+  assert.equal((await db.run('UPDATE demo.people SET flag=FALSE')).rowsChanged, 1);
+  assert.deepEqual(await db.get("PRAGMA table_info('demo.people')"), {
+    cid: 0, name: 'id', type: 'INTEGER', notnull: true, dflt_value: null, pk: true,
+  });
+  assert.equal((await db.all('DESCRIBE demo.people'))[2].default.toLowerCase(), 'true');
+  const cleared = await db.query('TRUNCATE demo.people');
+  assert.deepEqual(cleared.rows, [{ Count: 1 }]);
+  assert.equal(cleared.rowsChanged, 1);
+  assert.deepEqual(await db.all('FROM demo.people'), []);
+  await assert.rejects(db.exec('DROP SCHEMA demo'), { code: 'CATALOG' });
+  await db.exec('DROP SCHEMA demo CASCADE');
+  await assert.rejects(db.exec('FROM demo.people'));
+});
+
+test('composite keys and BY NAME inserts apply defaults', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec(`CREATE TABLE t(a INTEGER, b INTEGER, c VARCHAR DEFAULT 'test', PRIMARY KEY(a,b));
+    INSERT INTO t BY NAME SELECT 2 AS b, 1 AS a;
+    INSERT INTO t VALUES (1,3,'ok')`);
+  await assert.rejects(db.exec("INSERT INTO t VALUES (1,2,'bad')"), { code: 'CONSTRAINT' });
+  assert.deepEqual(await db.all('FROM t ORDER BY ALL'), [{ a: 1, b: 2, c: 'test' }, { a: 1, b: 3, c: 'ok' }]);
+  await db.exec('CREATE TABLE d(i INT DEFAULT 4, j VARCHAR); INSERT INTO d DEFAULT VALUES');
+  assert.deepEqual(await db.get('FROM d'), { i: 4, j: null });
+});
+
+test('register, append, Arrow IPC and user-defined functions', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  db.registerFunction(udf({ name: 'twice', args: [DataType.Int64], returns: DataType.Int64, run: x => x * 2 }));
+  await db.register('source', [{ id: 1, s: 'a' }, { id: 2, s: 'b' }]);
+  await db.register('empty_rows', [], { id: DataType.Int32 });
+  assert.deepEqual(await db.all('FROM empty_rows'), []);
+  await db.exec('CREATE TABLE dest AS SELECT twice(id) AS id, s FROM source');
+  assert.equal(await db.append('dest', [{ id: 6, s: 'c' }, { s: 'd', id: 8 }]), 2);
+  assert.equal(await db.append('dest', []), 0);
+  const data = await db.toArrow('FROM dest ORDER BY id');
+  await db.registerArrow('copy_of_dest', data);
+  assert.deepEqual(await db.all('FROM copy_of_dest'), [{ id: 2, s: 'a' }, { id: 4, s: 'b' }, { id: 6, s: 'c' }, { id: 8, s: 'd' }]);
+  assert.deepEqual(await db.get('SELECT SUM(id) AS total FROM copy_of_dest'), { total: 20 });
+});
+
+test('Arrow registration releases paused sources and preserves the current table', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.register('source', [{ id: 7 }]);
+  for (const method of ['signal', 'interrupt']) {
+    const started = Promise.withResolvers();
+    const controller = new AbortController();
+    let closed = 0;
+    const chunks = {
+      [Symbol.asyncIterator]: () => ({
+        next() { started.resolve(); return new Promise(() => {}); },
+        async return() { closed++; return { done: true }; },
+      }),
+    };
+    const pending = db.registerArrow('source', chunks, { signal: controller.signal });
+    await started.promise;
+    if (method === 'signal') controller.abort();
+    else db.interrupt();
+    await assert.rejects(pending, { code: 'INTERRUPTED' });
+    assert.equal(closed, 1);
+    assert.deepEqual(await db.get('FROM source'), { id: 7 });
+  }
+});
+
+test('Arrow registration closes chunk sources on completion and invalid headers', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  const data = await db.toArrow('SELECT 9007199254740993::BIGINT AS id');
+  let closed = 0;
+  async function* chunks(bytes) {
+    try {
+      for (let i = 0; i < bytes.length; i += 7) yield bytes.subarray(i, i + 7);
+    } finally { closed++; }
+  }
+  await db.registerArrow('items', chunks(data));
+  assert.equal(closed, 1);
+  assert.deepEqual(await db.get('FROM items'), { id: 9007199254740993n });
+  await assert.rejects(db.registerArrow('items', chunks(new Uint8Array(4))), DuckDBError);
+  assert.equal(closed, 2);
+  assert.deepEqual(await db.get('FROM items'), { id: 9007199254740993n });
+});
+
+test('streaming rows and batches, cancellation and shutdown', async () => {
+  const db = await open(), c = db.connect();
+  const values = [];
+  for await (const row of c.stream('FROM range(?)', [10000000])) {
+    values.push(row.range);
+    if (values.length === 3) break;
+  }
+  assert.deepEqual(values, [0, 1, 2]);
+  let total = 0;
+  for await (const b of c.batches('FROM range(20000)')) total += b.numRows;
+  assert.equal(total, 20000);
+  const controller = new AbortController();
+  const stream = c.stream('FROM range(1000)', [], { signal: controller.signal });
+  assert.equal((await stream.next()).value.range, 0);
+  controller.abort();
+  await assert.rejects(stream.next(), { code: 'INTERRUPTED' });
+  await assert.rejects(c.query('SELECT 1', [], { signal: controller.signal }), { code: 'INTERRUPTED' });
+  assert.equal((await c.get('SELECT 1 AS n')).n, 1);
+  const statement = await c.prepare('select 1');
+  await db.close();
+  await db.close();
+  assert.ok(c.closed);
+  assert.throws(() => db.connect(), DuckDBError);
+  await assert.rejects(statement.run(), { code: 'CLOSED' });
+  await assert.rejects(c.all('SELECT 1'), { code: 'CLOSED' });
+});

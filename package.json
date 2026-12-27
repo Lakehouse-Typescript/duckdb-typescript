@@ -1,0 +1,33 @@
+{
+  "name": "duckdb-typescript",
+  "version": "0.1.0",
+  "description": "Embedded analytical SQL in TypeScript with DuckDB syntax, Arrow batches, transactions and local files.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=22.18" },
+  "keywords": ["duckdb", "typescript", "sql", "analytics", "parquet", "arrow"],
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./errors": { "types": "./dist/error-catalog.d.ts", "default": "./dist/error-catalog.js" },
+    "./package.json": "./package.json"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": { "duckdb-ts": "./dist/cli.js", "duckdb-typescript": "./dist/cli.js" },
+  "files": ["dist", "README.md", "LICENSE", "FEATURES.md", "examples"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:package": "npm run build && node scripts/verify-package.mjs",
+    "test:reference": "npm run build && node scripts/reference.mjs",
+    "prepack": "node scripts/clean.mjs && npm run build"
+  },
+  "dependencies": {
+    "datafusion-typescript": ">=0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": ">=22",
+    "typescript": ">=5.9"
+  }
+}
