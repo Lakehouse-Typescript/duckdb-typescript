@@ -63,6 +63,20 @@ export const cases = [
   ['SELECT countif(v) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n FROM (VALUES (1,NULL),(2,false),(3,true),(4,NULL),(5,NULL)) t(i,v) ORDER BY i', [[null],[0],[1],[1],[null]]],
   ['SELECT list(i ORDER BY i DESC) AS items, median(i) AS middle FROM range(4) t(i)', [[[3,2,1,0],1.5]]],
   ["SELECT string_agg(v, ',' ORDER BY i) AS labels, arg_max(v,i) AS latest FROM (VALUES (2,'B'),(1,'A')) t(i,v)", [['A,B','B']]],
+  [`SELECT arg_max(x,k ORDER BY pos DESC), arg_min(x,k ORDER BY pos DESC),
+      max_by(x,k ORDER BY pos), min_by(x,k ORDER BY pos)
+    FROM (VALUES ('n',1,3),('a',1,4),('b',2,5),('m',2,6),(NULL,2,7),('z',NULL,8)) t(x,k,pos)`,
+    [['m','a','b','n']]],
+  [`SELECT g, argmax(x,k ORDER BY rank DESC NULLS LAST, pos DESC) FILTER (WHERE pos < 6),
+      argmin(x,k ORDER BY rank NULLS FIRST, pos), arg_max_null(x,k ORDER BY pos DESC),
+      arg_min_null(x,k ORDER BY pos)
+    FROM (VALUES (1,'A',2,NULL,1),(1,'B',2,1,2),(1,'C',2,1,3),(1,'D',2,3,6),(1,NULL,2,4,7),
+      (2,'X',NULL,1,1),(3,NULL,1,1,1),(3,'Y',2,2,2)) t(g,x,k,rank,pos)
+    GROUP BY g ORDER BY g`, [[1,'C','A',null,'A'],[2,null,null,null,null],[3,'Y','Y','Y',null]]],
+  [`SELECT arg_max(DISTINCT x,k ORDER BY x DESC), arg_min(DISTINCT x,k ORDER BY k,x DESC),
+      arg_max(x,k+1 ORDER BY x DESC) FILTER (WHERE k>10)
+    FROM (VALUES ('a',1),('b',1),('a',2),('z',2),('z',2)) t(x,k)`, [['z','b',null]]],
+  ['SELECT arg_max(i,i ORDER BY i DESC), arg_min_null(i,i) FROM range(0) t(i)', [[null,null]]],
   ['SELECT bool_and(i>0) AS a, bool_or(i>2) AS b FROM range(4) t(i)', [[false,true]]],
   ['SELECT first(i ORDER BY i) AS lo, last(i ORDER BY i) AS hi FROM range(5) t(i)', [[0,4]]],
   ['SELECT arbitrary(x ORDER BY n) AS a, any_value(x ORDER BY n DESC) AS v FROM (VALUES (1,NULL),(2,42),(3,20)) t(n,x)', [[null,20]]],

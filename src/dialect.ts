@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { isDeepStrictEqual } from 'node:util';
 import { Parser, type Statement } from 'datafusion-typescript/engine';
 import { setOrder } from './set-order.js';
 import type { Query } from './sql.js';
@@ -64,7 +65,8 @@ function call(name: string, args: Expr[]): Call {
 const aliases = new Map(Object.entries({
   list: 'array_agg', first: 'first_value', last: 'last_value',
   approx_count_distinct: 'approx_distinct', approx_quantile: 'approx_percentile_cont',
-  max_by: 'arg_max', min_by: 'arg_min', group_concat: 'string_agg', listagg: 'string_agg',
+  max_by: 'arg_max', min_by: 'arg_min', argmax: 'arg_max', argmin: 'arg_min',
+  group_concat: 'string_agg', listagg: 'string_agg',
   stddev: 'stddev_samp', strftime: 'to_char', strptime: 'to_timestamp',
   strlen: 'octet_length', lcase: 'lower', ucase: 'upper', sign: 'signum',
   string_split: 'string_to_array', str_split: 'string_to_array', split: 'string_to_array',
@@ -90,6 +92,36 @@ function firstInOrder(fn: Call, value: Expr, skipNulls: boolean): Expr {
   return skipNulls ? window : { k: 'access', root: window, chain: [{ k: 'dot', expr: stringExpr('v') }] };
 }
 
+function orderedExtreme(fn: Call, name: string, [value, key]: Expr[]): Expr {
+  // Equal (value, key) pairs give the same winner. Validate the original
+  // argument list before replacing a DISTINCT pair with a single value.
+  if (fn.distinct) {
+    const args = [unparenthesize(value), unparenthesize(key)];
+    function matches(node: Record<string, unknown>) {
+      const expr = node as Expr;
+      return args.some(arg => {
+        // The binder still checks that an unqualified reference is unambiguous.
+        if (arg.k === 'ident' && expr.k === 'compound') return nameOf(arg.id) === nameOf(expr.parts.at(-1)!);
+        if (expr.k === 'ident' && arg.k === 'compound') return nameOf(expr.id) === nameOf(arg.parts.at(-1)!);
+        return isDeepStrictEqual(expr, arg);
+      });
+    }
+    transform(fn.orderBy, node => {
+      if (node.k === 'ident' || node.k === 'compound')
+        throw new DuckDBError('BINDER', 'In a DISTINCT aggregate, ORDER BY must use the aggregate arguments');
+      return node;
+    }, matches);
+  }
+  const valid: Expr = { k: 'is', what: 'NULL', negated: true, expr: key };
+  const filter: Expr = fn.filter ? { k: 'binary', op: 'AND', left: fn.filter, right: valid } : valid;
+  // Compare the primary key first. Forward every tie-breaker to the same
+  // ordered accumulator so the winning row is stable across input batches.
+  return firstInOrder({
+    ...fn, args: [fn.args[0]], distinct: false, filter,
+    orderBy: [{ expr: key, asc: name.startsWith('arg_min'), nullsFirst: false, fill: false }, ...fn.orderBy],
+  }, value, !name.endsWith('_null'));
+}
+
 function adaptCall(fn: Call): Expr {
   if (fn.name.length !== 1) return fn;
   const name = nameOf(fn.name[0]), args = fn.args.map(a => a.value as Expr);
@@ -100,6 +132,11 @@ function adaptCall(fn: Call): Expr {
   if (name === 'current_schema' && !args.length) return stringExpr('main');
   if ((name === 'arbitrary' || name === 'any_value') && args.length === 1)
     return firstInOrder(fn, args[0], name === 'any_value');
+  const alias = aliases.get(name);
+  const aggregate = alias ?? name;
+  if (!fn.over && args.length === 2 && (aggregate === 'arg_min_null' || aggregate === 'arg_max_null' ||
+      (fn.orderBy.length && (aggregate === 'arg_min' || aggregate === 'arg_max'))))
+    return orderedExtreme(fn, aggregate, args);
   if ((name === 'len' || name === 'length') && args.length === 1) return rename('__duck_length');
   if (name === 'list_count' && args.length === 1) return call('array_length', [call('array_compact', args)]);
   if (name === 'typeof' && args.length === 1) {
@@ -148,7 +185,6 @@ function adaptCall(fn: Call): Expr {
   if (name === 'divide' && args.length === 2) return { k: 'binary', op: '/', left: args[0], right: args[1] };
   if (name === 'fdiv' && args.length === 2)
     return call('floor', [{ k: 'binary', op: '/', left: cast(args[0], 'DOUBLE'), right: args[1] }]);
-  const alias = aliases.get(name);
   return alias ? { ...fn, name: [ident(alias)] } : fn;
 }
 

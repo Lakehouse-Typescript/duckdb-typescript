@@ -35,6 +35,11 @@ Use `arbitrary(status ORDER BY ts DESC)` for the latest status, including a
 recorded `NULL`. Use `any_value(status ORDER BY ts DESC)` for the latest
 non-null status. Both accept `FILTER` and also work over ordered window frames.
 
+For a grouped report, `arg_max(owner, ts ORDER BY position DESC)` picks the
+owner at the latest timestamp, using the largest source position to break ties.
+`arg_min` picks the earliest timestamp. Both use rows with a known owner and
+timestamp. Use `arg_max_null` or `arg_min_null` to include an unassigned owner.
+
 `count_if(predicate)` and `countif(predicate)` count true values. A group with
 only false and null predicates returns zero if at least one is false. Empty
 groups and groups of entirely null predicates return `NULL`. Use a boolean

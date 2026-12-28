@@ -2,6 +2,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { open } from 'duckdb-typescript';
 
+test('ordered DISTINCT extrema use only values determined by their arguments', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  const source = ' FROM (VALUES (1,2,1),(2,2,2)) t(x,k,pos)';
+  await assert.rejects(db.query('SELECT arg_max(DISTINCT x,k ORDER BY pos)' + source), { code: 'BINDER' });
+  assert.deepEqual(await db.get('SELECT min_by(DISTINCT x,k ORDER BY -x) AS winner' + source), { winner: 2 });
+  assert.deepEqual(await db.get('SELECT arg_max(DISTINCT x,k ORDER BY t.x DESC) AS winner' + source), { winner: 2 });
+});
+
 test('count_if infers Boolean literals while typed values require a Boolean', async t => {
   const db = await open();
   t.after(() => db.close());
