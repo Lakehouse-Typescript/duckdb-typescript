@@ -171,7 +171,15 @@ function literal(v: Literal): Expr {
     if (!Number.isFinite(v)) return cast(stringExpr(String(v)), 'DOUBLE');
     if (Number.isInteger(v) && !Number.isSafeInteger(v))
       throw new DuckDBError('PARAMETER', 'Use bigint for integers outside the safe number range');
-    return numberExpr(v);
+    if (!Number.isInteger(v)) {
+      // Decimal256 has room for 76 places. Smaller fractions still fit in a DOUBLE.
+      const text = String(v);
+      const exponent = /(?:\.(\d+))?e-(\d+)$/.exec(text);
+      if (exponent && Number(exponent[2]) + (exponent[1]?.length ?? 0) > 76)
+        return cast(stringExpr(text), 'DOUBLE');
+    }
+    // The parser represents a leading minus as an operator on an unsigned token.
+    return v < 0 ? { k: 'unary', op: '-', expr: numberExpr(-v) } : numberExpr(v);
   }
   if (v instanceof Date) {
     if (!Number.isFinite(v.getTime())) throw new DuckDBError('PARAMETER', 'Invalid Date');

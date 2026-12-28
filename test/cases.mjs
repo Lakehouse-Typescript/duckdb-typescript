@@ -80,10 +80,38 @@ export const cases = [
   ["SELECT strftime(DATE '2024-02-29', '%Y-%m') AS month_key", [['2024-02']]],
   ["SELECT DATE '2024-01-10' - DATE '2024-01-04' AS days", [[6]]],
   [`SELECT json_extract_string('{"a":["x","y"]}', '$.a[1]') AS item, json_valid('bad') AS valid`, [['y',false]]],
+  [`SELECT json_extract('[12,23]', 1), json_extract_string('[12,23]', -2), json_extract('[12,23]', '1'),
+      json_extract('{"1":8}', 1), json_extract('{"1":8}', '1')`, [['23','12',null,null,'8']]],
+  [`SELECT i, json_extract_path(doc, i), (doc::JSON ->> i)
+    FROM (VALUES (-3),(-1),(0),(1),(2),(NULL)) t(i)
+    CROSS JOIN (VALUES ('[9007199254740992,9007199254740993]')) d(doc) ORDER BY i NULLS LAST`,
+    [[-3,null,null],[-1,'9007199254740993','9007199254740993'],[0,'9007199254740992','9007199254740992'],
+      [1,'9007199254740993','9007199254740993'],[2,null,null],[null,null,null]]],
+  [`SELECT count(DISTINCT json_extract_path_text(doc, 0::BIGINT))
+    FROM (VALUES ('[9007199254740992]'),('[9007199254740993]')) t(doc)`, [[2]]],
   [`SELECT json_array_length('[1,2,3]') AS n, json_type('{"x":true}', '$.x') AS t`, [[3,'BOOLEAN']]],
   [`SELECT json_extract('[1,2]', '$.length'), json_type('[1,2]', '/length'), json_extract('[1,2]', '$.0')`, [[null,null,null]]],
   [`SELECT json_extract('{"0":"x"}', '$[0]'), json_extract_string('{"0":"x"}', '$.0'), json_extract('[1,2]', '/0')`, [[null,'x','1']]],
   [`SELECT json_extract('[1,2]', '/-1'), json_extract('[1,2]', '$[#-1]'), json_extract('[1,2]', '$[-0]')`, [[null,'2','1']]],
   [`SELECT json_extract('{"a.b":3}', 'a.b'), json_extract('{"a/b":{"~":[4]}}', '/a~1b/~0/0'), json_extract('[5]', '')`, [['3','4','[5]']]],
+  [`SELECT json_extract(doc, '$.id'), json_extract_string(doc, '$.id')::BIGINT, json_type(doc, '$.id')
+    FROM (VALUES ('{"id":9007199254740993}'), ('{"id":9223372036854775807}'), ('{"id":-9223372036854775808}')) t(doc)`,
+    [['9007199254740993',9007199254740993n,'UBIGINT'],['9223372036854775807',9223372036854775807n,'UBIGINT'],
+      ['-9223372036854775808',-9223372036854775808n,'BIGINT']]],
+  [`SELECT json_extract_path(doc, 'data'), json_extract_path_text(doc, '/data/0/id')::UBIGINT,
+      (doc::JSON -> 'data' -> 0 ->> 'id'), json_type(doc, '$.data[0].id')
+    FROM (VALUES ('{"data": [ {"id":18446744073709551615,"label":"9007199254740993"}, 1.0, null ]}')) t(doc)`,
+    [['[{"id":18446744073709551615,"label":"9007199254740993"},1.0,null]',18446744073709551615n,'18446744073709551615','UBIGINT']]],
+  [`SELECT json_type(j), json_extract(j, '$') FROM (VALUES ('-9223372036854775809'), ('18446744073709551616'),
+      ('123.00'), ('1e+3'), ('1e21'), ('-0.0'), ('-0'), ('0'), ('1e400')) t(j)`,
+    [['DOUBLE','-9223372036854775809'],['DOUBLE','18446744073709551616'],['DOUBLE','123.0'],['DOUBLE','1000.0'],
+      ['DOUBLE','1e21'],['DOUBLE','-0.0'],['BIGINT','0'],['UBIGINT','0'],['DOUBLE','1e400']]],
+  [`SELECT json_extract(j, '$.values'), json_type(j, '$.values[0]'), json_type(j, '$.values[3]')
+    FROM (VALUES ('{"values":[-1e-400,4.94e-324,1e-6,1e-7,1.234e+308,-1.2300E+400]}')) t(j)`,
+    [['[-0.0,5e-324,0.000001,1e-7,1.234e308,-1.2300E+400]','DOUBLE','DOUBLE']]],
+  [`SELECT json_extract(j, '$.id.rawJSON'), json_type(j, '/id/rawJSON'), json_array_length(j, '$.id'),
+      json_extract_string(j, '$.rawJSON'), json_extract(j, '$.value'), json_extract_string(j, '$.value')
+    FROM (VALUES ('{"id":9007199254740993,"rawJSON":"text","value":null}')) t(j)`,
+    [[null,null,0,'text','null',null]]],
   ['SELECT sum(i) AS total FROM range(1000000) t(i)', [[499999500000]]],
 ];

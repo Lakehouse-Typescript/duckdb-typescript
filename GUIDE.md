@@ -20,6 +20,10 @@ Use the [orders example](README.md#quick-start) for the prepared statement and A
 
 Bind values with `?` or numbered `$1` parameters and an array, or `$name` parameters and an object. A query with several statements returns the last result. Use a single statement for parameters.
 
+Use `bigint` for integers outside JavaScript's safe range. Fractional numbers bind as decimals through 76 decimal places. Smaller fractions that require more places bind as `DOUBLE`, including `Number.MIN_VALUE`.
+
+For JSON extraction, bind an integer to select an array element or a string to select a key or path. For example, `-1` selects the last item and `'1'` selects the object key named `1`.
+
 To try a prepared statement, place this block inside the quick start's `try` block, just after `db.register`.
 
 ```ts

@@ -22,8 +22,27 @@ function dateDiff(unit: string, a: Date, b: Date) {
   }
 }
 
-function lookup(json: string, path: string): unknown {
-  let value: unknown = JSON.parse(json);
+// Node 22 provides the original numeric token and raw JSON output ahead of our ES2023 typings.
+const tokens = JSON as JSON & {
+  parse(text: string, reviver: typeof reviveNumber): unknown;
+  rawJSON(text: string): unknown;
+  isRawJSON(value: unknown): value is { readonly rawJSON: string };
+};
+
+function reviveNumber(_key: string, value: unknown, context: { source?: string }): unknown {
+  if (typeof value !== 'number') return value;
+  const source = context.source!;
+  // Keep wide integers as unquoted digits even when extracting an entire object or array.
+  if (!/[.eE]/.test(source)) return Number.isSafeInteger(value) ? value : tokens.rawJSON(source);
+  if (!Number.isFinite(value)) return tokens.rawJSON(source);
+  // DuckDB prints integral doubles with a decimal point unless it uses scientific notation.
+  const text = Object.is(value, -0) ? '-0' : String(value).replace('e+', 'e');
+  return tokens.rawJSON(Number.isInteger(value) && !text.includes('e') ? text + '.0' : text);
+}
+
+function lookup(json: string, path: string | number | bigint): unknown {
+  let value: unknown = tokens.parse(json, reviveNumber);
+  if (typeof path !== 'string') return Array.isArray(value) ? value.at(Number(path)) : undefined;
   if (path === '$' || path === '') return value;
   const pointer = path.startsWith('/');
   const keys: (string | number)[] = [];
@@ -39,7 +58,7 @@ function lookup(json: string, path: string): unknown {
     }
   } else keys.push(path);
   for (let key of keys) {
-    if (value === null || typeof value !== 'object') return undefined;
+    if (value === null || typeof value !== 'object' || tokens.isRawJSON(value)) return undefined;
     // JSON Pointer tokens depend on the container. JSONPath distinguishes .0 from [0].
     if (Array.isArray(value)) {
       if (typeof key === 'string') {
@@ -52,19 +71,27 @@ function lookup(json: string, path: string): unknown {
   return value;
 }
 
+function jsonExtractor(name: string, alias: string, asText: boolean) {
+  const { definition } = udf({ name, aliases: [alias], args: [D.Utf8, D.Utf8], returns: D.Utf8,
+    run: (text, path: string | number | bigint) => {
+      const value = lookup(text, path);
+      if (asText && (value === null || typeof value === 'string')) return value;
+      return JSON.stringify(value) ?? null;
+    } });
+  // A numeric index selects an array item. The same digits as text select an object key.
+  const { sig } = signature;
+  const paths = sig.oneOf(sig.string(2), sig.exact(D.Utf8, D.Int64));
+  return { definition: { ...definition, lenient: false, signature: signature.signature(paths) } };
+}
+
 const timestamp = D.Timestamp('Millisecond');
 const functions = [
   udf({ name: 'date_diff', aliases: ['datediff'], args: [D.Utf8, timestamp, timestamp], returns: D.Int64, run: dateDiff }),
   udf({ name: 'json_valid', args: [D.Utf8], returns: D.Boolean, run: text => {
     try { JSON.parse(text); return true; } catch { return false; }
   } }),
-  udf({ name: 'json_extract', aliases: ['json_extract_path'], args: [D.Utf8, D.Utf8], returns: D.Utf8,
-    run: (text, path) => JSON.stringify(lookup(text, path)) ?? null }),
-  udf({ name: 'json_extract_string', aliases: ['json_extract_path_text'], args: [D.Utf8, D.Utf8], returns: D.Utf8,
-    run: (text, path) => {
-      const value = lookup(text, path);
-      return value == null ? null : typeof value === 'string' ? value : JSON.stringify(value);
-    } }),
+  jsonExtractor('json_extract', 'json_extract_path', false),
+  jsonExtractor('json_extract_string', 'json_extract_path_text', true),
   udf({ name: 'json_array_length', args: [D.Utf8, D.Utf8], returns: D.UInt64, run: (text, path) => {
     const value = lookup(text, path);
     return value === undefined ? null : Array.isArray(value) ? value.length : 0;
@@ -74,7 +101,14 @@ const functions = [
     if (x === undefined) return null;
     if (x === null) return 'NULL';
     if (Array.isArray(x)) return 'ARRAY';
-    if (typeof x === 'number') return Number.isInteger(x) ? (x < 0 ? 'BIGINT' : 'UBIGINT') : 'DOUBLE';
+    if (typeof x === 'number') return x < 0 || Object.is(x, -0) ? 'BIGINT' : 'UBIGINT';
+    if (tokens.isRawJSON(x)) {
+      const text = x.rawJSON;
+      if (text.length > 20 || /[.eE]/.test(text)) return 'DOUBLE';
+      const integer = BigInt(text);
+      if (integer < -(1n << 63n) || integer >= 1n << 64n) return 'DOUBLE';
+      return integer < 0n ? 'BIGINT' : 'UBIGINT';
+    }
     return typeof x === 'string' ? 'VARCHAR' : typeof x === 'boolean' ? 'BOOLEAN' : 'OBJECT';
   } }),
   udf({ name: 'isfinite', args: [D.Float64], returns: D.Boolean, run: Number.isFinite }),

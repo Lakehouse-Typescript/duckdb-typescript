@@ -82,6 +82,45 @@ test('parameters bind in SQL order and keep SQL text separate from values', asyn
     await assert.rejects(db.query(sql, args), { code: 'PARAMETER' });
 });
 
+test('prepared JSON extractions distinguish integer indexes from string paths', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  const query = await db.prepare('SELECT json_extract(?, ?) AS item, (?::JSON ->> ?) AS label');
+  t.after(() => query.close());
+  const input = '[9007199254740992,9007199254740993]';
+  for (const [index, expected] of [[-1, '9007199254740993'], [-2n, '9007199254740992'], [-0, '9007199254740992'],
+    ['1', null], ['/1', '9007199254740993'], ['$[1]', '9007199254740993'], [null, null]]) {
+    assert.deepEqual(await query.get([input, index, input, index]), { item: expected, label: expected });
+  }
+  for (const path of ['1.0', '1::UBIGINT']) {
+    await assert.rejects(db.get("SELECT json_extract('[1,2]', " + path + ")"), { code: 'BINDER' });
+  }
+});
+
+test('bound numeric signs follow SQL literals across integers, decimals and exponents', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  assert.deepEqual(await db.get('SELECT $n AS n, $x AS x', { n: Number.MIN_SAFE_INTEGER, x: -1.25 }),
+    { n: Number.MIN_SAFE_INTEGER, x: '-1.25' });
+  assert.deepEqual(await db.get('SELECT 1 / ? AS z, ? AS fraction', [-0, -1e-7]), { z: Infinity, fraction: '-0.0000001' });
+  await assert.rejects(db.get('SELECT ?', [-(2 ** 53)]), { code: 'PARAMETER' });
+});
+
+test('bound fractions use DOUBLE when their decimal scale exceeds 76 places', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  const query = await db.prepare('SELECT ? AS x');
+  t.after(() => query.close());
+  for (const value of [1e-77, -1.2e-76, Number.MIN_VALUE, -Number.MIN_VALUE, 1e-100]) {
+    const result = await query.query([value]);
+    assert.deepEqual(result.columnTypes(), ['DOUBLE']);
+    assert.deepEqual(result.getRowsJS(), [[value]]);
+  }
+  const decimal = await query.query([-1.2e-75]);
+  assert.deepEqual(decimal.columnTypes(), ['DECIMAL(76,76)']);
+  assert.deepEqual(decimal.getRowsJS(), [['-0.' + '0'.repeat(74) + '12']]);
+});
+
 test('scripts understand quotes, nested comments, empty statements and dollar strings', async t => {
   const db = await open();
   t.after(() => db.close());

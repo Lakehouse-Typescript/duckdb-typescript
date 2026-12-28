@@ -208,11 +208,8 @@ export function adapt(statement: Statement, sourceNames: (s: Select) => Set<stri
       return { ...node, kind: node.what === 'Semi' ? 'leftSemi' : 'leftAnti' };
     if (node.k === 'binary') {
       const e = node as unknown as Extract<Expr, { k: 'binary' }>;
-      if (e.op === '->' || e.op === '->>') {
-        const path = e.right.k === 'value' && e.right.value.k === 'number'
-          ? stringExpr('$[' + e.right.value.text + ']') : e.right;
-        return call(e.op === '->' ? 'json_extract' : 'json_extract_string', [e.left, path]);
-      }
+      if (e.op === '->' || e.op === '->>')
+        return call(e.op === '->' ? 'json_extract' : 'json_extract_string', [e.left, e.right]);
       if (e.op === '/') return { ...e, left: cast(e.left, 'DOUBLE'), right: cast(e.right, 'DOUBLE') };
       if (e.op === '//') return { ...e, op: '/' };
       if (e.op === '^' || e.op === 'BIT_XOR') return call('power', [e.left, e.right]);
