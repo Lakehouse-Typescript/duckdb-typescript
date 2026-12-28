@@ -31,6 +31,21 @@ ORDER BY city;
 
 The pivot returns a row per city with columns `2025` and `2026`. The window query returns the largest sale per city.
 
+Give each pivot key an alias to keep report columns stable. SQL `NULL` and the text
+`'null'` each get their own total. This query returns `missing = 125` and `literal = 225`.
+
+```sql
+PIVOT (VALUES (NULL, 125), ('null', 225)) AS orders(channel, cents)
+ON channel IN (NULL AS missing, 'null' AS literal)
+USING sum(cents);
+```
+
+Generated names use suffixes such as `_1` and `_2` for collisions. With several measures,
+use `USING sum(cents) AS paid, count(*) AS orders` for labels such as `missing_paid`.
+You can use signed numbers, dates and timezone-free timestamps as keys. A `VALUES`
+column containing both `DECIMAL` and `DOUBLE` keys uses `DOUBLE` labels, so `2.50`
+and `1e-7` appear as `2.5` and `1e-07`. Give each `IN` value one entry.
+
 Use `COLUMNS` to apply one expression to several fields. This query produces `total_net` and `total_tax` with values 30 and 6.
 
 ```sql
@@ -56,9 +71,13 @@ Column patterns use JavaScript regular expressions. Percentage limits materializ
 | JSON | `read_json`, `read_json_auto`, `read_ndjson`, object arrays and line-delimited objects | Line-delimited objects |
 | Parquet | `read_parquet` and `parquet_scan` with file paths, lists and globs | `COPY ... TO` with codec, compression level and row group size |
 | Arrow IPC | `read_arrow` and `registerArrow` | `COPY ... TO` and `toArrow` |
+| Iceberg | `iceberg_scan` on a local table or metadata JSON, with snapshot and timestamp selection | Use `iceberg-typescript` |
+| Delta Lake | `delta_scan` on a local table, with version and timestamp selection | Use `delta-typescript` |
 | Avro | `read_avro` | Use a Parquet or Arrow export for interchange |
 
 File paths also work directly in `FROM 'events.parquet'`. For predictable CSV imports, the default is a header and a comma delimiter. Set `header=false` for a file starting with data and `delim='|'` for pipe-separated values.
+
+`read_json` and `read_json_auto` detect an array of objects or one object per line in each file. For example, `SELECT * FROM read_json_auto('logs/*.json*')` can combine `today.json` with `yesterday.json.gz`. The same syntax works with path lists and registered stores. For a known layout, set `format='array'` or `format='newline_delimited'` to skip detection.
 
 Use `.dtsdb` for the local snapshot format and Parquet or Arrow for interchange with native DuckDB. The snapshot model suits databases that fit in memory. A commit rewrites the snapshot, so batch related writes inside a transaction. Conflict detection works at table granularity. Each file supports a single local writer, with additional in-process connections through `connect()`.
 

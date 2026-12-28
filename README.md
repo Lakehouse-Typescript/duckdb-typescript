@@ -43,6 +43,6 @@ try {
 
 The template binds `minimum` as a query parameter. To inspect column names, types and nullability, read `report.columns`. For a separate project, install the archive produced by `npm pack`.
 
-[SQL guide](GUIDE.md) · [Arrow exchange](GUIDE.md#exchange-arrow-data) · [Examples](examples) · [Development](GUIDE.md#development)
+[Iceberg and Delta Lake](GUIDE.md#query-iceberg-and-delta-lake) · [SQL guide](GUIDE.md) · [Arrow exchange](GUIDE.md#exchange-arrow-data) · [Examples](examples) · [Development](GUIDE.md#development)
 
 [Features](FEATURES.md) · [Apache 2.0](LICENSE)

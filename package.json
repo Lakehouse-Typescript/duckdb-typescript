@@ -22,7 +22,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": { "duckdb-ts": "./dist/cli.js", "duckdb-typescript": "./dist/cli.js" },
-  "files": ["dist", "README.md", "LICENSE", "FEATURES.md", "examples"],
+  "files": ["dist", "README.md", "GUIDE.md", "LICENSE", "FEATURES.md", "examples"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -34,7 +34,17 @@
   "dependencies": {
     "datafusion-typescript": ">=0.1.0"
   },
+  "peerDependencies": {
+    "iceberg-typescript": ">=0.10.0",
+    "delta-typescript": ">=0.5.0"
+  },
+  "peerDependenciesMeta": {
+    "iceberg-typescript": { "optional": true },
+    "delta-typescript": { "optional": true }
+  },
   "devDependencies": {
+    "iceberg-typescript": ">=0.10.0",
+    "delta-typescript": ">=0.5.0",
     "@types/node": ">=22",
     "typescript": ">=5.9"
   }

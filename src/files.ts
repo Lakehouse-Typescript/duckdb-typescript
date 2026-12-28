@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { open, rename, rm } from 'node:fs/promises';
+import { rename, rm } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import type { AnyFrame, FileCompression, Parameters, ParquetWriteOptions, SessionContext } from 'datafusion-typescript';
 import type { Statement } from 'datafusion-typescript/engine';
+import { autoJson } from './json.js';
+import { lakeTable } from './lakehouse.js';
 import { DuckDBError } from './errors.js';
 import { ident, nameOf, str, tokens, transform, type Expr, type Relation } from './sql.js';
 
 type Options = Map<string, string>;
 const readers = new Map(Object.entries({
+  iceberg_scan: 'iceberg', delta_scan: 'delta',
   read_csv: 'csv', read_csv_auto: 'csv', csv_scan: 'csv',
   read_json: 'json', read_json_auto: 'json', read_ndjson: 'ndjson', read_ndjson_auto: 'ndjson',
   read_parquet: 'parquet', parquet_scan: 'parquet', read_arrow: 'arrow', read_avro: 'avro',
@@ -49,16 +52,7 @@ function literalValue(expr: Expr): string {
   throw new DuckDBError('BINDER', 'Use a literal or bound value for file options');
 }
 
-async function jsonLayout(path: string): Promise<'array' | 'lines'> {
-  if (/[*?\[]|\.(gz|zst|bz2|xz)$/i.test(path)) return 'lines';
-  const file = await open(path, 'r');
-  try {
-    const { buffer, bytesRead } = await file.read(Buffer.alloc(4096));
-    return buffer.toString('utf8', 0, bytesRead).trimStart().startsWith('[') ? 'array' : 'lines';
-  } finally { await file.close(); }
-}
-
-async function read(ctx: SessionContext, paths: string[], type: string, opts: Options): Promise<AnyFrame> {
+async function read(ctx: SessionContext, paths: string[], type: string, opts: Options, signal: AbortSignal): Promise<AnyFrame> {
   const path = paths[0];
   if (!path) throw new DuckDBError('BINDER', 'Expected a file path');
   const compression = option(opts, 'compression')?.toLowerCase() as FileCompression | undefined;
@@ -79,8 +73,9 @@ async function read(ctx: SessionContext, paths: string[], type: string, opts: Op
     checkOptions(opts);
     if (layout && !['auto', 'array', 'newline_delimited'].includes(layout))
       throw new DuckDBError('BINDER', 'Expected JSON format auto, array, or newline_delimited');
-    return ctx.readJson(paths, { layout: type === 'ndjson' || layout === 'newline_delimited' ? 'lines'
-      : layout === 'array' ? 'array' : await jsonLayout(path), compression });
+    if (type === 'ndjson' || layout === 'newline_delimited') return ctx.readJson(paths, { layout: 'lines', compression });
+    if (layout === 'array') return ctx.readJson(paths, { layout, compression });
+    return autoJson(ctx, paths, compression, signal);
   }
   if (compression) throw new DuckDBError('UNSUPPORTED', 'Compression is detected from this file format');
   checkOptions(opts);
@@ -90,7 +85,7 @@ async function read(ctx: SessionContext, paths: string[], type: string, opts: Op
   throw new DuckDBError('UNSUPPORTED', 'Unknown file format for ' + path);
 }
 
-export async function resolveFiles(ctx: SessionContext, statement: Statement, enabled: boolean): Promise<Statement> {
+export async function resolveFiles(ctx: SessionContext, statement: Statement, enabled: boolean, signal: AbortSignal): Promise<Statement> {
   const sources: { name: string; paths: string[]; type: string; options: Options }[] = [];
   const plan = transform(statement, node => {
     if (node.k !== 'table' || !('args' in node)) return node;
@@ -107,14 +102,26 @@ export async function resolveFiles(ctx: SessionContext, statement: Statement, en
       if (!a.name) throw new DuckDBError('BINDER', 'Expected a named file option');
       const name = nameOf(a.name);
       if (options.has(name)) throw new DuckDBError('BINDER', 'Duplicate file option ' + name);
-      options.set(name, literalValue(a.value as Expr));
+      const arg = a.value as Expr;
+      // Bound bigint IDs and Date values arrive as typed string literals.
+      const lake = type === 'iceberg' || type === 'delta';
+      const input = lake && arg.k === 'cast' && arg.type.k === 'plain' &&
+        ['BIGINT', 'HUGEINT', 'TIMESTAMP'].includes(arg.type.name) ? arg.expr :
+        lake && arg.k === 'typed' && arg.type.k === 'plain' && arg.type.name === 'TIMESTAMP'
+          ? { k: 'value' as const, value: arg.value } : arg;
+      options.set(name, literalValue(input));
     }
     const name = '__file_' + randomUUID().replaceAll('-', '');
     sources.push({ name, paths, type, options });
     const alias = t.alias ?? { name: ident(shorthand ? basename(id.value).split('.')[0] : nameOf(id)), columns: [] };
     return { ...t, name: [ident(name)], args: null, alias };
   });
-  for (const source of sources) ctx.register(source.name, await read(ctx, source.paths, source.type, source.options));
+  for (const { name, paths, type, options } of sources) {
+    if (type === 'iceberg' || type === 'delta') {
+      if (paths.length !== 1 || !paths[0]) throw new DuckDBError('BINDER', 'Expected one table path');
+      ctx.register(name, await lakeTable(type, paths[0], options));
+    } else ctx.register(name, await read(ctx, paths, type, options, signal));
+  }
   return plan;
 }
 

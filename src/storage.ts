@@ -1,4 +1,4 @@
-import { link, open, readFile, rename, rm, writeFile, type FileHandle } from 'node:fs/promises';
+import { link, open, readFile, rename, rm, truncate, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -7,6 +7,7 @@ import { MemTable } from 'datafusion-typescript/engine';
 import { IpcStreamReader, IpcWriter } from 'datafusion-typescript/files';
 import { fresh, parts, schemaOf, validate, type Catalog, type Entry } from './catalog.js';
 import { DuckDBError } from './errors.js';
+import { commit, journalMagic, replay, type Journal } from './journal.js';
 import { installFunctions } from './functions.js';
 import type { Check, Macro } from './definitions.js';
 
@@ -18,12 +19,12 @@ interface Directory {
 }
 
 // Each table occupies an Arrow IPC stream. The directory and checksum follow the data.
-async function writeSnapshot(handle: FileHandle, catalog: Catalog) {
+async function writeSnapshot(catalog: Catalog, emit: (bytes: Uint8Array) => Promise<void>) {
   const directory: Directory = { schemas: [...catalog.schemas], macros: [...catalog.macros], items: [] };
   const hash = createHash('sha256');
   async function write(bytes: Uint8Array) {
     hash.update(bytes);
-    await handle.writeFile(bytes);
+    await emit(bytes);
     return bytes.byteLength;
   }
   await write(MAGIC);
@@ -40,8 +41,7 @@ async function writeSnapshot(handle: FileHandle, catalog: Catalog) {
   const size = Buffer.alloc(4);
   size.writeUInt32LE(await write(Buffer.from(JSON.stringify(directory))));
   await write(size);
-  await handle.writeFile(hash.digest());
-  await handle.sync();
+  await emit(hash.digest());
 }
 
 async function readSnapshot(data: Buffer): Promise<Catalog> {
@@ -120,7 +120,11 @@ export class Storage {
   readonly path: string;
   readonly readOnly: boolean;
   private lock?: string;
-  constructor(path: string, readOnly: boolean) {
+  private journal?: Journal;
+  private failed = false;
+  constructor(path: string, readOnly: boolean, private readonly persistence?: 'snapshot' | 'incremental') {
+    if (persistence !== undefined && persistence !== 'snapshot' && persistence !== 'incremental')
+      throw new DuckDBError('IO', 'Expected snapshot or incremental persistence');
     this.path = resolve(path);
     this.readOnly = readOnly;
   }
@@ -137,7 +141,11 @@ export class Storage {
         await this.save(catalog);
         return catalog;
       }
-      return await readSnapshot(data);
+      if (!data.subarray(0, journalMagic.length).equals(journalMagic)) return await readSnapshot(data);
+      this.journal = replay(data);
+      const catalog = await readSnapshot(this.journal.snapshot);
+      if (!this.readOnly && this.journal.end < data.length) await truncate(this.path, this.journal.end);
+      return catalog;
     } catch (error) {
       await this.close();
       if (error instanceof DuckDBError) throw error;
@@ -148,10 +156,42 @@ export class Storage {
   }
   async save(catalog: Catalog) {
     if (!this.lock) throw new DuckDBError('READ_ONLY', 'This database is read-only');
+    if (this.failed) throw new DuckDBError('IO', 'Reopen the database after a failed journal recovery');
+    if (this.persistence === 'incremental' || (this.journal && this.persistence !== 'snapshot')) {
+      const chunks: Uint8Array[] = [];
+      await writeSnapshot(catalog, async bytes => { chunks.push(bytes); });
+      const { bytes, append, journal } = commit(Buffer.concat(chunks), this.journal);
+      if (append) await this.append(bytes, this.journal!.end);
+      else await this.replace(write => write(bytes));
+      this.journal = journal;
+    } else {
+      await this.replace(write => writeSnapshot(catalog, write));
+      this.journal = undefined;
+    }
+  }
+  private async append(bytes: Buffer, end: number) {
+    const handle = await open(this.path, 'r+');
+    try {
+      if ((await handle.stat()).size !== end) throw new DuckDBError('IO', 'Database size changed during a write');
+      try {
+        for (let i = 0; i < bytes.length;) {
+          const { bytesWritten } = await handle.write(bytes, i, bytes.length - i, end + i);
+          if (!bytesWritten) throw new DuckDBError('IO', 'Incomplete journal write');
+          i += bytesWritten;
+        }
+        await handle.sync();
+      } catch (error) {
+        try { await handle.truncate(end); await handle.sync(); }
+        catch { this.failed = true; }
+        throw error;
+      }
+    } finally { await handle.close(); }
+  }
+  private async replace(encode: (write: (bytes: Uint8Array) => Promise<void>) => Promise<void>) {
     const tmp = this.path + '.' + randomUUID() + '.tmp';
     try {
       const handle = await open(tmp, 'wx', 0o600);
-      try { await writeSnapshot(handle, catalog); }
+      try { await encode(bytes => handle.writeFile(bytes)); await handle.sync(); }
       finally { await handle.close(); }
       await rename(tmp, this.path);
       if (process.platform !== 'win32') {

@@ -21,6 +21,8 @@ export function asError(error: unknown): DuckDBError {
       SQL_PARSE: 'PARSER', SCHEMA: 'BINDER', PLAN: 'BINDER', IO: 'IO', PARQUET: 'IO',
       NOT_IMPLEMENTED: 'UNSUPPORTED', CANCELLED: 'INTERRUPTED',
     };
+    if (error.code === 'CONFIGURATION' && error.detail.includes('ctx.registerStore('))
+      return new DuckDBError('IO', error.detail.replace('ctx.registerStore(', 'db.registerStore('), error);
     const code = /non-nullable|not null constraint/i.test(message) ? 'CONSTRAINT'
       : codes[error.code] ?? 'EXECUTION';
     return new DuckDBError(code, error.detail, error);

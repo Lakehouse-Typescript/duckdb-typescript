@@ -1,5 +1,6 @@
 import { DataFrame, SessionContext, type AnyFunction, type Parameters, type Row, type Schema } from 'datafusion-typescript';
 import { Engine, MemTable, MemorySchema, TableRef, type LogicalPlan, type Statement } from 'datafusion-typescript/engine';
+import type { StoreRegistration } from './stores.js';
 import { copyTable, keyOf, newTable, parts, rowCount, schemaOf, tableKey, validate,
   type Catalog, type Entries, type Entry, type Table } from './catalog.js';
 import { adapt } from './dialect.js';
@@ -11,12 +12,14 @@ import { DuckDBError } from './errors.js';
 import { parseCopy, resolveFiles, writeFile, type Copy } from './files.js';
 import { installFunctions } from './functions.js';
 import { indexed, insert, modify, type Conflict, type Mutation } from './mutations.js';
-import { parseReshape, reshapeSQL, type Reshape } from './reshape.js';
+import { parseReshape, pivotSource, reshapeSQL, type Reshape } from './reshape.js';
 import { changed, columnsOf, empty, QueryResult, rowsOf, sqlType, type ResultOptions } from './result.js';
 import { bind, edit, fold, ident, nameOf, normalizeSQL, tokens, transform, type Of, type Expr, type Ident } from './sql.js';
 
 export interface Options extends ResultOptions {
   readOnly?: boolean;
+  /** New files default to snapshots. Existing files keep their format until explicitly changed. */
+  persistence?: 'snapshot' | 'incremental';
   externalAccess?: boolean;
   threads?: number;
   memoryLimit?: string;
@@ -34,6 +37,7 @@ export function session(options: Options): SessionContext {
   });
 }
 export interface Environment {
+  stores: ReadonlyMap<string, StoreRegistration>;
   catalog: Catalog;
   temporary: Entries;
   functions: Set<AnyFunction>;
@@ -90,7 +94,10 @@ export class Executor implements AsyncDisposable {
     this.temporary = env.temporary;
     this.visible = new Map([...this.catalog.entries, ...this.temporary]);
     this.objects = new ObjectNames(this.catalog.schemas, this.visible);
+    const stores = Array.from(env.stores, ([url, store]) =>
+      [url, typeof store === 'function' ? store(signal) : store] as const);
     this.ctx = session(env.options);
+    for (const [url, store] of stores) this.ctx.registerStore(url, store);
     this.engine = new Engine(this.ctx.state);
     installFunctions(this.ctx);
     for (const fn of env.functions) this.ctx.register(fn);
@@ -195,7 +202,7 @@ export class Executor implements AsyncDisposable {
       this.loadedViews.add(key);
     }
     const tables = metadata(this.ctx, statement, this.catalog, this.visible, this.temporary);
-    const files = await resolveFiles(this.ctx, tables, this.env.options.externalAccess !== false);
+    const files = await resolveFiles(this.ctx, tables, this.env.options.externalAccess !== false, this.signal);
     const names = new Names(this.ctx);
     return adapt(names.bind(files), select => names.sources(select));
   }
@@ -218,7 +225,8 @@ export class Executor implements AsyncDisposable {
       const count = await cached.count({ signal: this.signal });
       return cached.limit(Math.floor(count * portion / 100), skip);
     }
-    const plan = await this.ctx.state.plan(await this.resolve(statement));
+    const input = reshape?.kind === 'pivot' ? pivotSource(statement) : statement;
+    const plan = await this.ctx.state.plan(await this.resolve(input));
     if (['ddl','dml','copy','statement'].includes(plan.kind)) return unsupported('writes inside a query');
     const frame = this.frame(plan);
     if (!reshape) return frame;

@@ -72,7 +72,88 @@ Run `node examples/parquet.mjs` for a self-contained [Parquet example](examples/
 
 Use `{ externalAccess: false }` to restrict SQL to the database and registered data. Use trusted SQL and bind input values.
 
-**Database files.** `DuckDB.open('shop.dtsdb')` opens or creates a package-specific snapshot. Each commit writes a checksummed replacement containing Arrow IPC streams, table definitions, views and macros. The file holds a complete database that loads into memory. A local writer owns a sidecar lock until close. `{ readOnly: true }` opens the last committed snapshot for reading. For native DuckDB databases, use DuckDB to export tables to Parquet, then read those files here. The two database formats are separate.
+**Database files.** `DuckDB.open('shop.dtsdb')` opens or creates a package-specific snapshot. By default each commit writes a checksummed replacement containing Arrow IPC streams, table definitions, views and macros. The file holds a complete database that loads into memory. A local writer owns a sidecar lock until close. `{ readOnly: true }` opens the last committed snapshot for reading. For native DuckDB databases, use DuckDB to export tables to Parquet, then read those files here. The two database formats are separate.
+
+**Incremental commits.** Choose `await DuckDB.open('shop.dtsdb', { persistence: 'incremental' })`
+for frequent changes to a small part of a database. Each commit compares the
+serialized snapshot in memory and appends the changed 4 KiB pages to a
+checksummed journal in the same file. A local 50,000-row ledger test wrote
+7,150 bytes for a one-row update to an 802,725-byte file. The size depends on
+the Arrow layout. A change that shifts many pages can approach a full write.
+Allow memory for the previous and current encoded snapshots. Each snapshot
+and journal record fits in a 32-bit length field.
+
+Readers open the latest complete commit. A writer trims an interrupted final
+record before accepting new commits. Complete records require matching
+checksums. The writer periodically compacts the journal by atomically replacing
+it with one full record. Existing files retain their format on reopen. Pass
+`persistence: 'snapshot'` or `persistence: 'incremental'` to convert the file on
+the next successful change. Use snapshot mode to share files with older releases.
+
+### Query Iceberg and Delta Lake
+
+Install the optional readers for the tables you query.
+
+```sh
+npm install iceberg-typescript delta-typescript
+```
+
+Join local tables directly and bind the table paths as parameters.
+
+```ts
+const rows = await db.all(
+  `SELECT o.id, c.name
+   FROM iceberg_scan(?) o JOIN delta_scan(?) c ON o.customer_id = c.id
+   WHERE o.id >= ? ORDER BY o.id LIMIT 20`,
+  ['./warehouse/orders', './warehouse/customers', 100]
+);
+```
+
+Each scan opens a fixed snapshot at query time. The Iceberg reader also accepts a
+`.metadata.json` path. Use `iceberg_scan(?, snapshot_from_id = ?)` with a bigint
+snapshot ID or `delta_scan(?, version = ?)` with a log version for historical
+queries. For time travel, pass `snapshot_from_timestamp` to Iceberg or `timestamp`
+to Delta with a JavaScript Date or ISO timestamp. Unzoned timestamps use UTC.
+
+The planner sends selected columns, safe limits and supported filters to the
+table reader. These include integer, date, Boolean and text comparisons, IN lists
+and null checks. The reader applies table deletes and can skip files using
+partition values or statistics. SQL rechecks predicates for null semantics.
+Use `EXPLAIN` to see `projection` and `partial_filters` in the logical plan.
+
+The scans support scalar numbers, decimals, strings, binary data, dates, times,
+timestamps, structs, lists and maps. Use the corresponding table library for
+specialized types such as Variant and for writes. Set `externalAccess: false` to
+restrict access to database tables and registered data.
+
+## Query Parquet on S3
+
+Register a bucket on an open database. Every connection to that database can
+read the bucket, including prepared statements and transactions.
+
+```ts
+import { open, openDalStore } from 'duckdb-typescript';
+import { Operator } from 'opendal-typescript';
+
+const operator = Operator.fromUri('s3://warehouse', { region: 'us-east-1' });
+const db = await open();
+try {
+  db.registerStore('s3://warehouse', openDalStore(operator));
+  const rows = await db.all('SELECT id FROM read_parquet(?) LIMIT 5', ['s3://warehouse/events/*.parquet']);
+  console.table(rows);
+} finally {
+  await db.close();
+  await operator.close();
+}
+```
+
+Install `opendal-typescript` and `@aws-sdk/client-s3` for the [S3 example](examples/s3.ts).
+Use your AWS credential chain and run `node examples/s3.ts warehouse events/a.parquet us-east-1`.
+The read-only adapter uses range requests and passes the query signal to OpenDAL.
+The caller owns the operator. Use `db.unregisterStore('s3://warehouse')` to remove the
+binding for future statements. Register a DataFusion `FileStore` directly for a
+custom backend, or pass a function that takes an AbortSignal and returns a store.
+`COPY TO` writes local files.
 
 ## Transactions
 

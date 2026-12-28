@@ -9,6 +9,7 @@ import { Executor, session, type Environment, type Options, type Prepared } from
 import { columnsOf, empty, ownedBatch, QueryResult, rowsOf } from './result.js';
 import { bind, ident, nameOf, quote, splitSQL, tokens } from './sql.js';
 import { Storage } from './storage.js';
+import { storeOrigin, type StoreRegistration } from './stores.js';
 
 export interface QueryOptions { signal?: AbortSignal }
 
@@ -27,11 +28,12 @@ class Store {
   readonly options: Options;
   readonly writers = new Queue();
   readonly connections = new Set<Connection>();
+  readonly stores = new Map<string, StoreRegistration>();
   catalog = fresh();
   closed = false;
   constructor(path: string, options: Options) {
     this.options = { ...options };
-    if (path !== ':memory:') this.storage = new Storage(path, options.readOnly ?? false);
+    if (path !== ':memory:') this.storage = new Storage(path, options.readOnly ?? false, options.persistence);
   }
   async publish(base: Catalog, next: Catalog) {
     if (base === next) return;
@@ -134,7 +136,7 @@ export class Connection implements AsyncDisposable {
   private environment(): Environment {
     return {
       catalog: this.tx?.catalog ?? this.store.catalog, temporary: this.tx?.temporary ?? this.temporary,
-      options: this.options, functions: this.functions, path: this.store.storage?.path,
+      options: this.options, functions: this.functions, path: this.store.storage?.path, stores: this.store.stores,
     };
   }
   private enqueue<T>(task: (signal: AbortSignal) => Promise<T>, options: QueryOptions = {}): Promise<T> {
@@ -423,6 +425,18 @@ export class DuckDB extends Connection {
     return new DuckDB(store);
   }
   static create(path?: string, options?: Options) { return DuckDB.open(path, options); }
+  /** Register or replace an origin for all connections on this database. */
+  registerStore(url: string, store: StoreRegistration): this {
+    if (this.closed) throw new DuckDBError('CLOSED', 'Database is closed');
+    if (this.database.options.externalAccess === false)
+      throw new DuckDBError('READ_ONLY', 'External file access is disabled');
+    this.database.stores.set(storeOrigin(url), store);
+    return this;
+  }
+  unregisterStore(url: string): boolean {
+    if (this.closed) throw new DuckDBError('CLOSED', 'Database is closed');
+    return this.database.stores.delete(storeOrigin(url));
+  }
   connect(): Connection {
     if (this.closed) throw new DuckDBError('CLOSED', 'Database is closed');
     return new Connection(this.database);
@@ -431,6 +445,7 @@ export class DuckDB extends Connection {
     if (this.callbackActive(true)) return Promise.reject(new DuckDBError('TRANSACTION', 'Close the database after the transaction callback'));
     if (!this.shutdown) {
       this.database.closed = true;
+      this.database.stores.clear();
       const tasks = [...this.database.connections].map(c => c === this ? super.close() : c.close());
       this.shutdown = Promise.all(tasks).then(() => this.database.storage?.close());
     }
