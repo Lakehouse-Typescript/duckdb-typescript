@@ -3,7 +3,8 @@ import { rename, rm } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import type { AnyFrame, FileCompression, Parameters, ParquetWriteOptions, SessionContext } from 'datafusion-typescript';
 import type { Statement } from 'datafusion-typescript/engine';
-import { autoJson } from './json.js';
+import { scanJson } from './json.js';
+import { parquetLocation, scanParquet } from './parquet.js';
 import { lakeTable } from './lakehouse.js';
 import { DuckDBError } from './errors.js';
 import { ident, nameOf, str, tokens, transform, type Expr, type Relation } from './sql.js';
@@ -70,16 +71,25 @@ async function read(ctx: SessionContext, paths: string[], type: string, opts: Op
   }
   if (type === 'json' || type === 'ndjson') {
     const layout = option(opts, 'format')?.toLowerCase();
+    const sample = option(opts, 'sample_size') ?? '20480';
     checkOptions(opts);
     if (layout && !['auto', 'array', 'newline_delimited'].includes(layout))
       throw new DuckDBError('BINDER', 'Expected JSON format auto, array, or newline_delimited');
-    if (type === 'ndjson' || layout === 'newline_delimited') return ctx.readJson(paths, { layout: 'lines', compression });
-    if (layout === 'array') return ctx.readJson(paths, { layout, compression });
-    return autoJson(ctx, paths, compression, signal);
+    const inferRows = sample === '-1' ? Number.MAX_SAFE_INTEGER : Number(sample);
+    if (!Number.isSafeInteger(inferRows) || inferRows <= 0)
+      throw new DuckDBError('BINDER', 'JSON sample_size expects a positive integer or -1 for the entire input');
+    const format = type === 'ndjson' || layout === 'newline_delimited' ? 'lines' : layout === 'array' ? 'array' : 'auto';
+    return scanJson(ctx, paths, compression, format, inferRows, signal);
   }
   if (compression) throw new DuckDBError('UNSUPPORTED', 'Compression is detected from this file format');
+  if (type === 'parquet') {
+    const explicit = opts.has('union_by_name');
+    const byName = bool(opts, 'union_by_name', false);
+    const filename = option(opts, 'filename') || undefined;
+    checkOptions(opts);
+    return explicit || filename ? scanParquet(ctx, paths, byName, filename, signal) : ctx.readParquet(paths.map(parquetLocation));
+  }
   checkOptions(opts);
-  if (type === 'parquet') return ctx.readParquet(paths);
   if (type === 'arrow') return ctx.readArrow(paths);
   if (type === 'avro') return ctx.readAvro(paths);
   throw new DuckDBError('UNSUPPORTED', 'Unknown file format for ' + path);
@@ -109,7 +119,18 @@ export async function resolveFiles(ctx: SessionContext, statement: Statement, en
         ['BIGINT', 'HUGEINT', 'TIMESTAMP'].includes(arg.type.name) ? arg.expr :
         lake && arg.k === 'typed' && arg.type.k === 'plain' && arg.type.name === 'TIMESTAMP'
           ? { k: 'value' as const, value: arg.value } : arg;
-      options.set(name, literalValue(input));
+      const negativeSample = (type === 'json' || type === 'ndjson') && name === 'sample_size' &&
+        input.k === 'unary' && input.op === '-' && input.expr.k === 'value' && input.expr.value.k === 'number';
+      const value = negativeSample ? '-' + literalValue(input.expr) : literalValue(input);
+      if (type === 'parquet' && name === 'filename') {
+        // A quoted 'false' names a column. The boolean false leaves it out.
+        if (input.k === 'value' && input.value.k === 'string') {
+          if (!value) throw new DuckDBError('BINDER', 'Choose a nonempty filename column name');
+          options.set(name, value);
+        } else if (value === 'true' || value === '1') options.set(name, 'filename');
+        else if (value === 'false' || value === '0') options.set(name, '');
+        else throw new DuckDBError('BINDER', 'filename expects a boolean or a column name');
+      } else options.set(name, value);
     }
     const name = '__file_' + randomUUID().replaceAll('-', '');
     sources.push({ name, paths, type, options });

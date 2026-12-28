@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { DataFrame, SessionContext, type AnyFunction, type Parameters, type Row, type Schema } from 'datafusion-typescript';
 import { Engine, MemTable, MemorySchema, TableRef, type LogicalPlan, type Statement } from 'datafusion-typescript/engine';
 import type { StoreRegistration } from './stores.js';
@@ -58,6 +59,11 @@ export interface Prepared {
 }
 
 const unsupported = (what: string): never => { throw new DuckDBError('UNSUPPORTED', 'Unsupported ' + what); };
+
+function hasSubquery(node: unknown): boolean {
+  return !!node && typeof node === 'object' &&
+    (('k' in node && node.k === 'fullQuery') || Object.values(node).some(hasSubquery));
+}
 
 function describe(schema: Schema, table?: Table, pragma = false): QueryResult {
   const rows: Row[] = schema.fields.map((field, i) => {
@@ -204,7 +210,7 @@ export class Executor implements AsyncDisposable {
     const tables = metadata(this.ctx, statement, this.catalog, this.visible, this.temporary);
     const files = await resolveFiles(this.ctx, tables, this.env.options.externalAccess !== false, this.signal);
     const names = new Names(this.ctx);
-    return adapt(names.bind(files), select => names.sources(select));
+    return adapt(names.bind(files), names);
   }
 
   private frame(plan: LogicalPlan) {
@@ -343,6 +349,25 @@ export class Executor implements AsyncDisposable {
     return { ...s, source: { ...s.source, body: { ...body, rows } } };
   }
 
+  private indexedWrite(s: Of<'update'> | Of<'delete'>) {
+    if (s.k === 'delete' && (s.tables.length || s.limit || s.from.length !== 1))
+      return unsupported('DELETE with multiple targets or a limit');
+    const group = s.k === 'update' ? s.table : s.from[0], target = group.relation;
+    if (target.k !== 'table' || target.args || group.joins.length) return unsupported('write target');
+    const key = tableKey(target.name), [, name] = parts(key), entry = this.visible.get(key);
+    if (entry?.kind !== 'table') throw new DuckDBError('CATALOG', 'Unknown target table ' + name);
+    // Keep the original table visible to subqueries, including SELECT * on the same table.
+    const source = ident('__target_' + randomUUID().replaceAll('-', ''));
+    this.ctx.register(source.value, indexed(entry.table));
+    const alias = target.alias ?? { name: ident(name), columns: [] };
+    const table = { ...group, relation: { ...target, name: [source], alias } };
+    // Plan only the matching rows. An empty assignment list keeps the original
+    // values for DELETE and lets the planner bind the target alias in its predicate.
+    const statement: Of<'update'> = s.k === 'update' ? { ...s, table }
+      : { k: 'update', table, assignments: [], from: [], where: s.where, unsupported: null };
+    return { key, name, alias: alias.name, statement };
+  }
+
   private async write(s: Of<'insert'> | Of<'update'> | Of<'delete'> | Of<'truncate'>, options: Prepared) {
     const { byName, returning, conflict } = options;
     if (s.k === 'truncate') {
@@ -360,20 +385,15 @@ export class Executor implements AsyncDisposable {
       const source = await this.ctx.state.plan({ k: 'query', query: statement.source });
       statement = new Names(this.ctx).bind({ ...statement, columns: source.schema.toArrow().names().map(n => [ident(n)]) });
     }
-    if (returning && (statement.k === 'update' || statement.k === 'delete')) {
-      const target = statement.k === 'update' ? statement.table.relation : statement.from[0]?.relation;
-      if (target?.k !== 'table') return unsupported('RETURNING target');
-      const key = tableKey(target.name), [schema, name] = parts(key), entry = this.visible.get(key);
-      if (entry?.kind !== 'table') throw new DuckDBError('CATALOG', 'Unknown target table ' + name);
-      const provider = this.ctx.state.schema(new TableRef(name, schema));
-      provider.deregister!(name);
-      provider.register!(name, indexed(entry.table));
-    }
-    const plan = await this.engine.sql(statement);
+    // Subqueries can become joins, which the ordinary table filter cannot represent.
+    const matched = (statement.k === 'update' || statement.k === 'delete') && (returning || hasSubquery(statement))
+      ? this.indexedWrite(statement) : undefined;
+    const plan = await this.engine.sql(matched?.statement ?? statement);
     if (plan.kind !== 'dml' || !(plan.target instanceof MemTable)) return unsupported('write target');
-    const key = keyOf(plan.table.schema ?? 'main', plan.table.table), entry = this.visible.get(key);
+    const name = matched?.name ?? plan.table.table;
+    const key = matched?.key ?? keyOf(plan.table.schema ?? 'main', name), entry = this.visible.get(key);
     if (entry?.kind !== 'table') throw new DuckDBError('CATALOG', 'Unknown target table');
-    if (returning || conflict) {
+    if (matched || returning || conflict) {
       const batches = await this.frame(plan.input).collect();
       let result: Mutation;
       if (statement.k === 'insert') {
@@ -381,14 +401,14 @@ export class Executor implements AsyncDisposable {
         const specified = new Set(statement.columns.map(c => nameOf(c[0])));
         result = insert(entry.table, batches, conflict, specified);
       } else result = modify(entry.table, batches, statement.k === 'delete');
-      await this.validate({ ...entry, table: result.table }, plan.table.table);
+      await this.validate({ ...entry, table: result.table }, name);
       const count = result.affected.reduce((n, batch) => n + batch.numRows, 0);
       if (count) this.set(key, { ...entry, table: result.table });
       if (!returning) return changed(count, this.env.options);
       this.ctx.register('__affected', new MemTable(result.table.schema, [result.affected]));
       const query = transform(returning, node => node.k === 'table' && node.args === null &&
         Array.isArray(node.name) && node.name[0]?.value === '__affected'
-        ? { ...node, alias: { name: ident(plan.table.table), columns: [] } } : node);
+        ? { ...node, alias: { name: matched?.alias ?? ident(name), columns: [] } } : node);
       const rows = await this.collect(await this.read(query));
       return new QueryResult(rows.columns, rows.rows, count);
     }

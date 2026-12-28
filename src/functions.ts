@@ -1,23 +1,35 @@
-import { DataType as D, udf, type SessionContext } from 'datafusion-typescript';
-import { Scalar, Vector, isDecimal, isFloat, isInteger, type Datum, type Raw } from 'datafusion-typescript/arrow';
+import { DataType as D, columnUdf, udf, type SessionContext } from 'datafusion-typescript';
+import { IntervalValue, Scalar, Vector, isDecimal, isFloat, isInteger, type Datum, type Raw } from 'datafusion-typescript/arrow';
 import { signature } from 'datafusion-typescript/engine';
 import { DuckDBError } from './errors.js';
 import { sqlType, wideInteger } from './result.js';
 
-function dateDiff(unit: string, a: Date, b: Date) {
-  const year = b.getUTCFullYear() - a.getUTCFullYear();
-  const month = year * 12 + b.getUTCMonth() - a.getUTCMonth();
-  const boundary = (size: number) => Math.floor(b.getTime() / size) - Math.floor(a.getTime() / size);
-  switch (unit.toLowerCase().replace(/s$/, '')) {
-    case 'year': return year;
-    case 'quarter': return year * 4 + Math.floor(b.getUTCMonth() / 3) - Math.floor(a.getUTCMonth() / 3);
-    case 'month': return month;
-    case 'week': return Math.trunc(boundary(86400000) / 7);
-    case 'day': return boundary(86400000);
-    case 'hour': return boundary(3600000);
-    case 'minute': return boundary(60000);
-    case 'second': return boundary(1000);
-    case 'millisecond': return boundary(1);
+// Floor each instant independently. Integer division alone rounds pre-epoch values toward zero.
+function period(ns: bigint, width: bigint) {
+  return (ns < 0n ? ns - width + 1n : ns) / width;
+}
+
+function dateDiff(unit: string, start: bigint, end: bigint, clock: boolean) {
+  const boundary = (width: bigint) => period(end, width) - period(start, width);
+  const part = unit.toLowerCase().replace(/s$/, '');
+  if (clock && ['year', 'quarter', 'month', 'week', 'day'].includes(part))
+    throw new DuckDBError('UNSUPPORTED', 'TIME has no ' + part + ' boundaries');
+  switch (part) {
+    case 'year': case 'quarter': case 'month': {
+      const a = new Date(Number(period(start, 1_000_000n)));
+      const b = new Date(Number(period(end, 1_000_000n)));
+      const year = b.getUTCFullYear() - a.getUTCFullYear();
+      if (part === 'year') return year;
+      if (part === 'quarter') return year * 4 + Math.floor(b.getUTCMonth() / 3) - Math.floor(a.getUTCMonth() / 3);
+      return year * 12 + b.getUTCMonth() - a.getUTCMonth();
+    }
+    case 'week': return boundary(86_400_000_000_000n) / 7n;
+    case 'day': return boundary(86_400_000_000_000n);
+    case 'hour': return boundary(3_600_000_000_000n);
+    case 'minute': return boundary(60_000_000_000n);
+    case 'epoch': case 'second': return boundary(1_000_000_000n);
+    case 'millisecond': return boundary(1_000_000n);
+    case 'microsecond': return boundary(1_000n);
     default: throw new DuckDBError('UNSUPPORTED', 'Unknown date_diff unit ' + unit);
   }
 }
@@ -84,9 +96,60 @@ function jsonExtractor(name: string, alias: string, asText: boolean) {
   return { definition: { ...definition, lenient: false, signature: signature.signature(paths) } };
 }
 
-const timestamp = D.Timestamp('Millisecond');
+function nanosPerTick(type: D): bigint {
+  if (type.kind === 'Date32') return 86_400_000_000_000n;
+  if (type.kind === 'Date64') return 1_000_000n;
+  if (type.kind === 'Null') return 1n;
+  if (type.kind === 'Timestamp' || type.kind === 'Time32' || type.kind === 'Time64')
+    return { Second: 1_000_000_000n, Millisecond: 1_000_000n, Microsecond: 1_000n, Nanosecond: 1n }[type.unit];
+  throw new DuckDBError('BINDER', 'date_diff expects dates, timestamps or times');
+}
+
+function dateDiffFunctions() {
+  const { definition } = columnUdf({ name: 'date_diff', aliases: ['datediff'], args: [D.Utf8, D.Date32, D.Date32], returns: D.Int64,
+    run: ([units, starts, ends], n) => {
+      const from = nanosPerTick(starts.type), to = nanosPerTick(ends.type);
+      const clock = starts.type.kind === 'Time32' || starts.type.kind === 'Time64';
+      return Array.from({ length: n }, (_, i) => {
+        const unit = units.get(i), start = starts.get(i), end = ends.get(i);
+        return unit === null || start === null || end === null ? null
+          : dateDiff(String(unit), BigInt(start as number | bigint) * from, BigInt(end as number | bigint) * to, clock);
+      });
+    } });
+  // Keep each physical unit until the bigint calculation. A nanosecond vector
+  // cannot represent common end dates such as 9999-12-31.
+  const { sig, native, exactly, implicitly } = signature;
+  const unit = exactly(native.String), date = exactly(native.Date);
+  const stamp = exactly('Timestamp'), time = exactly('Time');
+  const types = sig.oneOf(sig.coercible(unit, date, date), sig.coercible(unit, stamp, stamp),
+    sig.coercible(unit, date, stamp), sig.coercible(unit, stamp, date), sig.coercible(unit, time, time));
+  // Only the parser can distinguish an untyped string literal from VARCHAR.
+  // Match its type to the other endpoint, including when that is a column.
+  function withLiteral(typed: signature.Coercion, target: signature.Native) {
+    const literal = implicitly(typed.to, [native.String], target);
+    return [sig.coercible(unit, typed, literal), sig.coercible(unit, literal, typed)];
+  }
+  const literals = sig.oneOf(...withLiteral(date, native.Date),
+    ...withLiteral(stamp, native.Timestamp('Microsecond')),
+    ...withLiteral(time, { native: 'Time(us)', castFor: () => D.Time64('Microsecond') }));
+  return [
+    { definition: { ...definition, lenient: false, signature: signature.signature(types) } },
+    { definition: { ...definition, name: '__duck_date_diff_literal', aliases: [],
+      lenient: false, signature: signature.signature(literals) } },
+  ];
+}
+
 const functions = [
-  udf({ name: 'date_diff', aliases: ['datediff'], args: [D.Utf8, timestamp, timestamp], returns: D.Int64, run: dateDiff }),
+  ...dateDiffFunctions(),
+  // Convert only when a row reaches the aggregate. On empty input even an
+  // invalid string contributes no rows and the result is NULL.
+  udf({ name: '__duck_boolean_literal', args: [D.Utf8], returns: D.Boolean, volatility: 'volatile', run: value => {
+    switch (value.toLowerCase()) {
+      case 'true': case 't': case 'yes': case 'y': case '1': return true;
+      case 'false': case 'f': case 'no': case 'n': case '0': return false;
+      default: throw new DuckDBError('EXECUTION', 'Cannot convert ' + value + ' to BOOLEAN');
+    }
+  } }),
   udf({ name: 'json_valid', args: [D.Utf8], returns: D.Boolean, run: text => {
     try { JSON.parse(text); return true; } catch { return false; }
   } }),
@@ -123,6 +186,28 @@ const functions = [
 function mapValues(input: Datum, type: D, convert: (x: NonNullable<Raw>) => Raw) {
   const apply = (x: Raw) => x === null ? null : convert(x);
   return input instanceof Scalar ? new Scalar(type, apply(input.value)) : Vector.from(type, Array.from(input, apply));
+}
+
+// Use the Arrow units directly so sub-millisecond digits survive conversion.
+function epoch(input: Datum): Datum {
+  const type = input.type;
+  return mapValues(input, D.Float64, value => {
+    if (value instanceof IntervalValue) {
+      const days = Math.trunc(value.months / 12) * 365.25 + (value.months % 12) * 30 + value.days;
+      return days * 86400 + Number(value.nanos / 1000n) / 1e6;
+    }
+    if (type.kind === 'Date32') return Number(value) * 86400;
+    if (type.kind === 'Date64') return Number(value) / 1000;
+    if (type.kind === 'Timestamp' || type.kind === 'Time32' || type.kind === 'Time64') {
+      if (type.unit === 'Nanosecond') {
+        // A timestamp just before 1970 belongs to the preceding microsecond.
+        const ns = BigInt(value as number | bigint);
+        return Number((ns < 0n ? ns - 999n : ns) / 1000n) / 1e6;
+      }
+      return Number(value) / (type.unit === 'Second' ? 1 : type.unit === 'Millisecond' ? 1000 : 1e6);
+    }
+    throw new DuckDBError('BINDER', 'epoch expects a date, time, timestamp or interval');
+  });
 }
 
 // DECIMAL casts round half away from zero. Floating point casts break ties to even.
@@ -162,6 +247,10 @@ export function installFunctions(ctx: SessionContext) {
     },
   });
   const registry = ctx.state.functions.scalar, unary = signature.signature(signature.sig.any(1));
+  registry.add({ name: 'epoch', signature: signature.signature(sig.oneOf(
+    sig.coercible(signature.exactly(native.Date)), sig.coercible(signature.exactly('Timestamp')),
+    sig.coercible(signature.exactly('Time')), sig.coercible(signature.exactly('Interval')))),
+    returnType: () => D.Float64, invoke: ([arg]) => epoch(arg) });
   registry.add({ name: 'typeof', signature: unary, returnType: () => D.Utf8,
     invoke: ([arg]) => Scalar.utf8(arg.type.kind === 'Null' ? '"NULL"' : sqlType(arg.type)) });
   registry.add({ name: '__duck_integer_input', signature: unary, returnType: args => args.types[0],

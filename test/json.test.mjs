@@ -130,3 +130,89 @@ test('mixed lists preserve encoded object names, empty inputs and the store’s 
   await assert.rejects(rows([first, 's3://second/id.json']), /same object store/);
   await assert.rejects(rows([first, 's3://first/absent*.json']), { code: 'IO' });
 });
+
+test('adjacent unsigned 64-bit JSON keys stay distinct through grouping, joins and COPY', async t => {
+  const { db, dir } = await fixture(t);
+  const a = 1n << 63n, b = a + 1n, max = (1n << 64n) - 1n;
+  const orders = [a, b, a, max, 1n].map((id, i) => `{"id":${id},"qty":${i + 1},"cost":1.5}`);
+  const lines = join(dir, 'orders.jsonl'), array = join(dir, 'orders.json.gz');
+  await writeFile(lines, orders.join('\n'));
+  await writeFile(array, gzipSync('[' + orders.join(',') + ']'));
+  for (const [file, scan] of [
+    [lines, 'read_ndjson_auto(?)'], [lines, "read_json(?, format='newline_delimited')"],
+    [array, 'read_json_auto(?)'], [array, "read_json(?, format='array')"],
+  ]) {
+    const result = await db.query(`SELECT id, sum(qty) AS qty FROM ${scan} GROUP BY id ORDER BY id`, [file]);
+    assert.deepEqual(result.columnTypes(), ['HUGEINT', 'HUGEINT']);
+    assert.deepEqual(result.rows, [{ id: 1, qty: 5 }, { id: a, qty: 4 }, { id: b, qty: 2 }, { id: max, qty: 4 }]);
+    assert.deepEqual(await db.all(`SELECT qty, cost FROM ${scan} o JOIN (SELECT ? AS id) k USING (id)`, [file, b]),
+      [{ qty: 2, cost: 1.5 }]);
+  }
+  await db.exec('CREATE TABLE orders(id HUGEINT, qty BIGINT, cost DOUBLE)');
+  await db.exec('COPY orders FROM ? (FORMAT JSON)', [lines]);
+  assert.deepEqual(await db.get('SELECT count(DISTINCT id) AS n, max(id) AS last_id FROM orders'), { n: 4, last_id: max });
+});
+
+test('JSON inference samples late keys, validates sample_size and respects signed HUGEINT bounds', async t => {
+  const { db, dir } = await fixture(t);
+  const path = join(dir, 'orders.json');
+  const min = -(1n << 127n), max = -min - 1n;
+  await writeFile(path, '{"id":1}\n'.repeat(1001) + `{"id":${min}}\n{"id":${max}}`);
+  for (const scan of ['read_json(?)', 'read_json_auto(?, sample_size=-1)', 'read_ndjson(?, sample_size=1003)'])
+    assert.deepEqual(await db.get(`SELECT min(id) AS lo, max(id) AS hi FROM ${scan}`, [path]), { lo: min, hi: max });
+  await assert.rejects(db.all('FROM read_json_auto(?, sample_size=1)', [path]), /Int64|BIGINT|range/);
+  for (const n of [0, -2, 1.5])
+    await assert.rejects(db.query('FROM read_json(?, sample_size=?)', [path, n]), { code: 'BINDER', message: /sample_size/ });
+  for (const id of [min - 1n, max + 1n]) {
+    await writeFile(path, `{"id":${id}}`);
+    await assert.rejects(db.all('FROM read_json_auto(?)', [path]), /128|HUGEINT/);
+  }
+});
+
+test('JSON globs and mixed file layouts widen nested integer keys by name', async t => {
+  const { db, dir } = await fixture(t);
+  const a = join(dir, 'a.json'), b = join(dir, 'b.json');
+  const wide = 18446744073709551615n;
+  const row = `{"id":${wide},"detail":{"keys":[null,${wide}]}}`;
+  await writeFile(a, '{"id":1,"detail":{"keys":[1]}}');
+  for (const contents of [row, '[' + row + ']']) {
+    await writeFile(b, contents);
+    for (const paths of [join(dir, '*.json'), [a, b]])
+      assert.deepEqual(await db.all('FROM read_json_auto(?) ORDER BY id', [paths]), [
+        {id: 1, detail: {keys: [1]}}, {id: wide, detail: {keys: [null, wide]}},
+      ]);
+  }
+});
+
+test('JSON samples keep negative zero, escaped text and wide IDs separate across reads', async t => {
+  const { db } = await fixture(t);
+  const a = 1n << 63n, b = a + 1n;
+  // Split an escaped quote and a long integer between the schema reader's chunks.
+  const prefix = '{"label":"', label = 'x'.repeat(4095 - prefix.length) + '"-0,18446744073709551615';
+  const head = '{"label":' + JSON.stringify(label) + ',"id":-0,"ratio":1e-2,"underflow":-0e309}\n{"id":';
+  const raw = head.padEnd(8190) + a + ',"ratio":2.5,"underflow":1e-400}\n{"id":' + b + ',"ratio":0.125}';
+  const remote = store(new Map([['payments.json', Buffer.from(raw)]]));
+  db.registerStore('s3://batch', remote);
+  const path = 's3://batch/payments.json';
+  assert.deepEqual(await db.all('SELECT id, ratio, label FROM read_json_auto(?) ORDER BY id', [path]), [
+    { id: 0, ratio: 0.01, label }, { id: a, ratio: 2.5, label: null }, { id: b, ratio: 0.125, label: null },
+  ]);
+  const underflow = await db.all('SELECT underflow FROM read_json_auto(?) ORDER BY id', [path]);
+  assert.deepEqual(underflow, [{ underflow: -0 }, { underflow: 0 }, { underflow: null }]);
+  assert.deepEqual(await db.get('SELECT count(*) AS n FROM read_json_auto(?)', [path]), { n: 3 });
+  assert.ok(remote.sources.every(source => source.closed));
+});
+
+test('casts and aggregates enforce integer bounds even after the sample', async t => {
+  const { db, dir } = await fixture(t);
+  const path = join(dir, 'ids.json');
+  for (const [first, late, error] of [
+    [1n, -(1n << 63n) - 1n, /Int64|BIGINT|range/],
+    [1n << 63n, 1n << 127n, /128|HUGEINT/],
+    [1n << 63n, -(1n << 127n) - 1n, /128|HUGEINT/],
+  ]) {
+    await writeFile(path, `[{"id":${first}},{"id":${late}}]`);
+    for (const projection of ['count(DISTINCT id)', 'CAST(id AS VARCHAR)'])
+      await assert.rejects(db.all(`SELECT ${projection} FROM read_json_auto(?, sample_size=1)`, [path]), error);
+  }
+});

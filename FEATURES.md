@@ -31,6 +31,21 @@ ORDER BY city;
 
 The pivot returns a row per city with columns `2025` and `2026`. The window query returns the largest sale per city.
 
+Use `arbitrary(status ORDER BY ts DESC)` for the latest status, including a
+recorded `NULL`. Use `any_value(status ORDER BY ts DESC)` for the latest
+non-null status. Both accept `FILTER` and also work over ordered window frames.
+
+`count_if(predicate)` and `countif(predicate)` count true values. A group with
+only false and null predicates returns zero if at least one is false. Empty
+groups and groups of entirely null predicates return `NULL`. Use a boolean
+condition such as `amount > 0` for numeric inputs.
+
+`date_diff` and `datediff` count boundaries through microseconds, including
+before 1970. For example, the last microsecond of 1969 and midnight on
+1 January 1970 are one microsecond apart and cross one day boundary. Give at
+least one endpoint a type such as `DATE` or `TIMESTAMP`. For two `TIME` values,
+use clock units from hours through microseconds.
+
 Give each pivot key an alias to keep report columns stable. SQL `NULL` and the text
 `'null'` each get their own total. This query returns `missing = 125` and `literal = 225`.
 
@@ -59,6 +74,7 @@ Column patterns use JavaScript regular expressions. Percentage limits materializ
 
 - Create schemas, regular and temporary tables, tables from queries, views and scalar SQL macros. Use `CREATE OR REPLACE`, `IF NOT EXISTS` and `DROP` for lifecycle operations.
 - Insert by position or name, use `DEFAULT` in individual values and assignments, update rows, delete rows, truncate tables and project affected rows with `RETURNING`.
+- Filter `UPDATE` and `DELETE` with `IN`, `NOT IN` and correlated `EXISTS` or `NOT EXISTS` subqueries. Use scalar queries and correlated aggregates in `SET`. Each statement reads the original rows and reports the affected count or the requested `RETURNING` columns.
 - Enforce `NOT NULL`, single or composite primary keys, unique keys and scalar `CHECK` constraints. `INSERT OR IGNORE` and `ON CONFLICT DO NOTHING` skip conflicting keys. `INSERT OR REPLACE` works with a single conflict key.
 - Inspect user objects with `SHOW TABLES`, `DESCRIBE`, `PRAGMA table_info`, `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()` and selected `information_schema` fields.
 - Use `EXPLAIN` and `EXPLAIN ANALYZE` to inspect the shared planner's operators. Register TypeScript functions with `registerFunction` and the exported `udf`, `asyncUdf` and `udaf` builders.
@@ -69,7 +85,7 @@ Column patterns use JavaScript regular expressions. Percentage limits materializ
 | --- | --- | --- |
 | CSV | `read_csv`, `read_csv_auto`, header and delimiter options, null text and quoted newlines | `COPY ... TO` with header, delimiter, null text and compression options |
 | JSON | `read_json`, `read_json_auto`, `read_ndjson`, object arrays and line-delimited objects | Line-delimited objects |
-| Parquet | `read_parquet` and `parquet_scan` with file paths, lists and globs | `COPY ... TO` with codec, compression level and row group size |
+| Parquet | `read_parquet` and `parquet_scan` with paths, lists, globs, `union_by_name` and `filename` | `COPY ... TO` with codec, compression level and row group size |
 | Arrow IPC | `read_arrow` and `registerArrow` | `COPY ... TO` and `toArrow` |
 | Iceberg | `iceberg_scan` on a local table or metadata JSON, with snapshot and timestamp selection | Use `iceberg-typescript` |
 | Delta Lake | `delta_scan` on a local table, with version and timestamp selection | Use `delta-typescript` |
@@ -78,6 +94,8 @@ Column patterns use JavaScript regular expressions. Percentage limits materializ
 File paths also work directly in `FROM 'events.parquet'`. For predictable CSV imports, the default is a header and a comma delimiter. Set `header=false` for a file starting with data and `delim='|'` for pipe-separated values.
 
 `read_json` and `read_json_auto` detect an array of objects or one object per line in each file. For example, `SELECT * FROM read_json_auto('logs/*.json*')` can combine `today.json` with `yesterday.json.gz`. The same syntax works with path lists and registered stores. For a known layout, set `format='array'` or `format='newline_delimited'` to skip detection.
+
+JSON scans sample 20,480 records by default. Use `sample_size=-1` to include every record when inferring types, or supply a positive row count. A field of plain integers uses `BIGINT` or, for wider values, signed `HUGEINT`. This keeps adjacent 64-bit identifiers distinct during joins, grouping and `COPY`. The JavaScript API returns large integers as `bigint`. Fields with fractions or exponent notation in the sample use `DOUBLE`. Quote identifiers that need a text representation, such as codes with leading zeros.
 
 Use `.dtsdb` for the local snapshot format and Parquet or Arrow for interchange with native DuckDB. The snapshot model suits databases that fit in memory. A commit rewrites the snapshot, so batch related writes inside a transaction. Conflict detection works at table granularity. Each file supports a single local writer, with additional in-process connections through `connect()`.
 

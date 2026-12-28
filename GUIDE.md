@@ -66,6 +66,23 @@ for await (const row of db.stream(
 }
 ```
 
+To combine Parquet exports from different dates, pass `union_by_name=true`.
+Columns follow the order in which they first appear. The scan matches names
+case-insensitively and fills missing fields with null. This also applies to
+structs inside lists and maps. Add `filename=true`
+for the file path or use a custom name to keep a physical `filename` column.
+
+```ts
+const rows = await db.all(
+  "SELECT id, city, source_file FROM read_parquet(?, union_by_name=true, filename='source_file') ORDER BY id",
+  ['orders/*.parquet']
+);
+```
+
+Both `read_parquet` and `parquet_scan` accept local paths, registered store
+URLs, globs and lists. Repeated paths contribute rows for each occurrence.
+The scan plans each file from its metadata and reads projected columns on demand.
+
 Run `node examples/parquet.mjs` for a self-contained [Parquet example](examples/parquet.mjs). It writes 10,000 readings to a temporary file. The window function ranks each sensor’s rows by descending ID, and `QUALIFY` keeps the latest reading for each sensor.
 
 | Sensor | Latest ID | Reading |

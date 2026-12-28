@@ -1,9 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import type { Statement } from 'datafusion-typescript/engine';
+import { Parser, type Statement } from 'datafusion-typescript/engine';
+import { setOrder } from './set-order.js';
+import type { Query } from './sql.js';
 import { expandColumns } from './columns.js';
 import { DuckDBError } from './errors.js';
+import type { Names } from './names.js';
 import { cast, ident, nameOf, numberExpr, str, stringExpr, transform,
-  type Call, type Expr, type Relation, type Select } from './sql.js';
+  type Call, type Expr, type Ident, type Of, type Relation, type Select } from './sql.js';
 
 const version: string = createRequire(import.meta.url)('../package.json').version;
 
@@ -58,16 +62,34 @@ function call(name: string, args: Expr[]): Call {
 }
 
 const aliases = new Map(Object.entries({
-  list: 'array_agg', first: 'first_value', last: 'last_value', arbitrary: 'any_value',
+  list: 'array_agg', first: 'first_value', last: 'last_value',
   approx_count_distinct: 'approx_distinct', approx_quantile: 'approx_percentile_cont',
   max_by: 'arg_max', min_by: 'arg_min', group_concat: 'string_agg', listagg: 'string_agg',
   stddev: 'stddev_samp', strftime: 'to_char', strptime: 'to_timestamp',
   strlen: 'octet_length', lcase: 'lower', ucase: 'upper', sign: 'signum',
   string_split: 'string_to_array', str_split: 'string_to_array', split: 'string_to_array',
   suffix: 'ends_with', prefix: 'starts_with', regexp_matches: 'regexp_like', list_value: 'make_array',
-  array_value: 'make_array', epoch: 'to_unixtime',
+  array_value: 'make_array',
 }));
 const dateParts = new Set(['year','month','day','hour','minute','second','quarter','week','dayofyear','dayofweek','isodow','isoyear']);
+function unparenthesize(expr: Expr): Expr {
+  while (expr.k === 'nested') expr = expr.expr;
+  return expr;
+}
+
+function firstInOrder(fn: Call, value: Expr, skipNulls: boolean): Expr {
+  if (fn.nullTreatment) throw new DuckDBError('BINDER', 'Use first_value for explicit NULL treatment');
+  // DuckDB orders both aggregates. DataFusion's any_value can discard ORDER BY.
+  const first: Call = { ...fn, name: [ident('first_value')], nullTreatment: skipNulls ? 'IGNORE NULLS' : 'RESPECT NULLS' };
+  if (!fn.over || !fn.filter) return first;
+  // Window FIRST_VALUE accepts IGNORE NULLS in place of FILTER. Wrap a selected
+  // null in a struct so arbitrary can distinguish it from a filtered-out row.
+  const selected: Expr = skipNulls ? value : { k: 'dictionary', entries: [{ key: ident('v'), value }] };
+  const guarded: Expr = { k: 'case', operand: null, branches: [{ when: fn.filter, then: selected }], otherwise: null };
+  const window: Call = { ...first, args: [{ ...fn.args[0], value: guarded }], filter: null, nullTreatment: 'IGNORE NULLS' };
+  return skipNulls ? window : { k: 'access', root: window, chain: [{ k: 'dot', expr: stringExpr('v') }] };
+}
+
 function adaptCall(fn: Call): Expr {
   if (fn.name.length !== 1) return fn;
   const name = nameOf(fn.name[0]), args = fn.args.map(a => a.value as Expr);
@@ -76,6 +98,8 @@ function adaptCall(fn: Call): Expr {
   if (name === 'version' && !args.length) return stringExpr('duckdb-typescript v' + version);
   if (name === 'current_database' && !args.length) return stringExpr('memory');
   if (name === 'current_schema' && !args.length) return stringExpr('main');
+  if ((name === 'arbitrary' || name === 'any_value') && args.length === 1)
+    return firstInOrder(fn, args[0], name === 'any_value');
   if ((name === 'len' || name === 'length') && args.length === 1) return rename('__duck_length');
   if (name === 'list_count' && args.length === 1) return call('array_length', [call('array_compact', args)]);
   if (name === 'typeof' && args.length === 1) {
@@ -86,14 +110,27 @@ function adaptCall(fn: Call): Expr {
   if (name === 'if' && args.length === 3)
     return { k: 'case', operand: null, branches: [{ when: args[0], then: args[1] }], otherwise: args[2] };
   if ((name === 'count_if' || name === 'countif') && args.length === 1) {
-    return rename('sum', [{ k: 'case', operand: null, branches: [{ when: args[0], then: numberExpr(1) }], otherwise: numberExpr(0) }]);
+    // DuckDB infers a Boolean for a string literal, while VARCHAR columns
+    // require an explicit cast.
+    const arg = unparenthesize(args[0]);
+    const operand = arg.k === 'value' && arg.value.k === 'string' ? call('__duck_boolean_literal', [arg]) : arg;
+    // A group of unknown predicates has a NULL sum. Only explicit false contributes zero.
+    return rename('sum', [{ k: 'case', operand, otherwise: null, branches: [
+      { when: { k: 'value', value: { k: 'bool', value: true } }, then: numberExpr(1) },
+      { when: { k: 'value', value: { k: 'bool', value: false } }, then: numberExpr(0) },
+    ] }]);
+  }
+  if ((name === 'date_diff' || name === 'datediff') && args.length === 3) {
+    const endpoints = args.slice(1).map(unparenthesize);
+    if (endpoints.every(e => e.k === 'value' && (e.value.k === 'null' || e.value.k === 'string')))
+      throw new DuckDBError('BINDER', name + ' needs a typed DATE, TIMESTAMP or TIME argument');
+    if (endpoints.some(e => e.k === 'value' && e.value.k === 'string'))
+      return rename('__duck_date_diff_literal');
   }
   if (dateParts.has(name) && args.length === 1) {
     const unit = name === 'dayofyear' ? 'doy' : name === 'dayofweek' ? 'dow' : name;
     return cast(call('date_part', [stringExpr(unit), args[0]]), 'BIGINT');
   }
-  if ((name === 'date_diff' || name === 'datediff') && args.length === 3)
-    return rename('date_diff', [args[0], cast(args[1], 'TIMESTAMP'), cast(args[2], 'TIMESTAMP')]);
   if (name === 'date_add' && args.length === 2) return { k: 'binary', op: '+', left: args[0], right: args[1] };
   if (name === 'strftime' && args.length === 2 && args[0].k === 'value' && args[0].value.k === 'string')
     return rename('to_char', [args[1], args[0]]);
@@ -139,9 +176,24 @@ function substitute(expr: Expr, aliases: Map<string, Expr>): Expr {
   return replace(expr) as Expr;
 }
 
-function asofJoins(query: Select): Select {
+type Factor = Select['from'][number]['relation'];
+
+// A real match may have an entirely null input row (e.g. coalesce(price_time, 0)).
+// Attach a single constant to the right input so only unmatched rows lose it.
+function markMatches(relation: Factor, marker: Ident): Factor {
+  const { query } = new Parser('VALUES (1)').statement() as Of<'query'>;
+  const flag: Factor = { k: 'derived', lateral: false, query, alias: { name: marker, columns: [marker] } };
+  return { k: 'nested', alias: null, table: { relation, joins: [
+    { kind: 'cross', relation: flag, constraint: { k: 'none' }, what: '', match: null },
+  ] } };
+}
+
+const reverseInequality: Record<string, string> = { '<': '>', '<=': '>=', '>': '<', '>=': '<=' };
+
+function asofJoins(query: Select, names: Names): Select {
+  const markers: Ident[] = [];
   let where = query.where;
-  const from = query.from.map(group => ({ ...group, joins: group.joins.map(join => {
+  const from = query.from.map(group => ({ ...group, joins: group.joins.map((join, index) => {
     if (join.kind !== 'asof' || join.match?.k !== 'ident' || join.constraint.k !== 'on') return join;
     const mode = join.match.id.value;
     if (mode !== '__asof_inner' && mode !== '__asof_left') return join;
@@ -152,25 +204,43 @@ function asofJoins(query: Select): Select {
       else terms.push(e);
     }
     split(join.constraint.expr);
-    const comparisons = terms.filter(e => e.k === 'binary' && ['>', '>=', '<', '<='].includes(e.op));
-    const match = comparisons[0];
-    if (comparisons.length !== 1 || match.k !== 'binary')
+    const comparisons = terms.filter(e => e.k === 'binary' && Object.hasOwn(reverseInequality, e.op));
+    const comparison = comparisons[0];
+    if (comparisons.length !== 1 || comparison.k !== 'binary')
       throw new DuckDBError('BINDER', 'ASOF JOIN expects one inequality');
-    const keys = terms.filter(e => e !== match);
+    const keys = terms.filter(e => e !== comparison);
+    // A star in a CTE can hide its output names until planning. Either input
+    // can identify the direction of the inequality.
+    const { left, op, right } = comparison;
+    const reversed = !names.references(right, join.relation) &&
+      (names.references(left, join.relation) || names.references(right, group.relation) ||
+       group.joins.slice(0, index).some(prior => names.references(right, prior.relation)));
+    const match = reversed ? { ...comparison, left: right, op: reverseInequality[op], right: left } : comparison;
+    let relation = join.relation;
     if (mode === '__asof_inner') {
-      const matched: Expr = { k: 'is', what: 'NULL', negated: true, expr: match.right };
+      let expr = match.right;
+      if (expr.k !== 'ident' && expr.k !== 'compound') {
+        const marker = ident('__asof_' + randomUUID().replaceAll('-', ''));
+        markers.push(marker);
+        relation = markMatches(relation, marker);
+        expr = { k: 'ident', id: marker };
+      }
+      const matched: Expr = { k: 'is', what: 'NULL', negated: true, expr };
       where = where ? { k: 'binary', op: 'AND', left: where, right: matched } : matched;
     }
     const constraint = keys.length ? { k: 'on' as const, expr: keys.reduce((left, right) =>
       ({ k: 'binary', op: 'AND', left, right })) } : { k: 'none' as const };
-    return { ...join, match, constraint };
+    return { ...join, relation, match, constraint };
   }) }));
-  return { ...query, from, where };
+  const items = query.items.map(item => item.k !== 'wildcard' || !markers.length ? item :
+    { ...item, options: { ...item.options, exclude: [...(item.options.exclude ?? []), ...markers] } });
+  return { ...query, items, from, where };
 }
 
-function projections(query: Select, sourceColumns: Set<string>): Select {
+function projections(query: Select, sources: Names): Select {
+  const sourceColumns = sources.sources(query);
   query = expandColumns(query, sourceColumns);
-  if (query.from.some(group => group.joins.some(j => j.kind === 'asof'))) query = asofJoins(query);
+  if (query.from.some(group => group.joins.some(j => j.kind === 'asof'))) query = asofJoins(query, sources);
   const aliases = new Map<string, Expr>(), names = new Set<string>();
   const items = query.items.map(item => {
     if (item.k !== 'expr') return item;
@@ -187,11 +257,12 @@ function projections(query: Select, sourceColumns: Set<string>): Select {
   return { ...query, items, where: query.where && substitute(query.where, aliases) };
 }
 
-export function adapt(statement: Statement, sourceNames: (s: Select) => Set<string>): Statement {
+export function adapt(statement: Statement, names: Names): Statement {
   const named = transform(statement, node => {
+    if (node.k === 'fullQuery') return setOrder(node as unknown as Query);
     if (node.k !== 'select') return node;
     const query = node as unknown as Select;
-    return projections(query, sourceNames(query));
+    return projections(query, names);
   });
   return transform(named, node => {
     if (node.k === 'plain' && node.name === 'HUGEINT') return { ...node, name: 'DECIMAL', args: [39, 0] };

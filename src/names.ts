@@ -1,14 +1,14 @@
 import type { Statement } from 'datafusion-typescript/engine';
 import type { SessionContext } from 'datafusion-typescript';
 import { keyOf, parts, type Entries } from './catalog.js';
-import { fold, ident, nameOf, transform, type Ident, type Query, type Select } from './sql.js';
+import { fold, ident, nameOf, transform, type Expr, type Ident, type Query, type Select } from './sql.js';
 
 type Name = readonly Ident[];
 type Factor = Select['from'][number]['relation'];
-function namesOf(q: Query): string[] {
-  if (q.body.k !== 'select') return [];
-  return q.body.items.flatMap(item => item.k !== 'expr' ? [] : item.alias ? [item.alias.value] :
-    item.expr.k === 'ident' ? [nameOf(item.expr.id)] : []);
+type WriteTarget = { name: string; fields: string[] };
+function qualifierOf(source: Factor) {
+  return 'alias' in source && source.alias ? source.alias.name :
+    source.k === 'table' ? source.name.at(-1) : undefined;
 }
 
 function resolver(fields: Iterable<string>) {
@@ -65,12 +65,49 @@ export class Names {
     const provider = this.ctx.state.catalog('memory').schema(schema)?.table(table);
     return provider && !(provider instanceof Promise) ? provider.schema.names() : [];
   }
+  // Carry visible names through SELECT * so both ASOF inputs can be subqueries.
+  private projected({ body }: Query): string[] {
+    if (body.k !== 'select') return [];
+    const names = new Set<string>();
+    for (const item of body.items) {
+      if (item.k === 'expr') {
+        if (item.alias) names.add(item.alias.value);
+        else if (item.expr.k === 'ident') names.add(nameOf(item.expr.id));
+        else if (item.expr.k === 'compound') names.add(nameOf(item.expr.parts.at(-1)!));
+        continue;
+      }
+      const { exclude, except, ilike, rename } = item.options;
+      if (ilike !== null) continue;
+      const omitted = new Set((exclude ?? except ?? []).map(nameOf));
+      const renamed = new Map(rename?.map(({ from, to }) => [nameOf(from), nameOf(to)]));
+      for (const group of body.from) {
+        for (const source of [group.relation, ...group.joins.map(j => j.relation)]) {
+          const alias = qualifierOf(source);
+          if (item.k === 'qualifiedWildcard' && (!alias || nameOf(alias) !== nameOf(item.name.at(-1)!))) continue;
+          for (const field of this.relation(source)) if (!omitted.has(field)) names.add(renamed.get(field) ?? field);
+        }
+      }
+    }
+    return [...names];
+  }
   private relation(source: Factor): string[] {
     if ('alias' in source && source.alias?.columns.length) return source.alias.columns.map(nameOf);
-    if (source.k === 'derived') return namesOf(source.query);
+    if (source.k === 'derived') return this.projected(source.query);
     if (source.k !== 'table') return [];
     if (source.args) return [nameOf(source.name.at(-1)!)];
     return this.fields(source.name);
+  }
+  references(expr: Expr, source: Factor): boolean {
+    const qualifier = qualifierOf(source);
+    const fields = this.relation(source);
+    let found = false;
+    transform(expr, node => {
+      if (node.k === 'ident') found ||= fields.includes(nameOf(node.id as Ident));
+      if (node.k === 'compound' && qualifier)
+        found ||= nameOf((node.parts as Name).at(-2)!) === nameOf(qualifier);
+      return node;
+    }, node => found || node.k === 'fullQuery' || node.k === 'lambda');
+    return found;
   }
   sources(query: Select): Set<string> {
     const fields = new Set<string>();
@@ -81,13 +118,18 @@ export class Names {
     }
     return fields;
   }
-  private expressions<T>(input: T, fields: Iterable<string>, qualifiers: string[] = []): T {
+  private expressions<T>(input: T, fields: Iterable<string>, qualifiers: string[] = [], target?: WriteTarget): T {
     const resolve = resolver(fields), qualifier = resolver(qualifiers);
+    // A local source can shadow the write target, even with different capitalization.
+    const bare = target ? resolver([...target.fields, ...fields]) : resolve;
+    const outer = target && !qualifiers.some(q => fold(q) === fold(target.name)) ? resolver(target.fields) : undefined;
     return transform(input, node => {
-      if (node.k === 'ident') return { ...node, id: resolve(node.id as Ident) };
+      if (node.k === 'ident') return { ...node, id: bare(node.id as Ident) };
       if (node.k === 'compound') {
         const parts = node.parts as Name;
         const prefix = parts.slice(0, -1);
+        if (outer && target && prefix.length && fold(prefix.at(-1)!.value) === fold(target.name))
+          return { ...node, parts: [...prefix.slice(0, -1), ident(target.name), outer(parts.at(-1)!)] };
         if (prefix.length) prefix[prefix.length - 1] = qualifier(prefix.at(-1)!);
         return { ...node, parts: [...prefix, resolve(parts.at(-1)!)] };
       }
@@ -101,7 +143,7 @@ export class Names {
       return node;
     }, node => node.k === 'fullQuery' || node.k === 'lambda');
   }
-  private query(q: Query): Query {
+  private query(q: Query, target?: WriteTarget): Query {
     if (q.body.k !== 'select') return q;
     const fields = this.sources(q.body);
     const qualifiers = q.body.from.flatMap(group => [group.relation, ...group.joins.map(j => j.relation)])
@@ -112,15 +154,18 @@ export class Names {
       aliases.push(item.alias.value);
       return { ...item, alias: ident(item.alias.value) };
     });
-    const body = this.expressions({ ...q.body, items }, [...aliases, ...fields], qualifiers);
-    return { ...q, body, orderBy: this.expressions(q.orderBy, [...fields, ...aliases], qualifiers) };
+    const body = this.expressions({ ...q.body, items }, [...aliases, ...fields], qualifiers, target);
+    return { ...q, body, orderBy: this.expressions(q.orderBy, [...fields, ...aliases], qualifiers, target) };
   }
   bind(s: Statement): Statement {
+    const source = s.k === 'update' ? s.table.relation : s.k === 'delete' ? s.from[0]?.relation : undefined;
+    const alias = source && qualifierOf(source);
+    const target = source && alias ? { name: nameOf(alias), fields: this.relation(source) } : undefined;
     const statement = transform(s, node => {
-      if (node.k === 'fullQuery') return this.query(node as unknown as Query);
+      if (node.k === 'fullQuery') return this.query(node as unknown as Query, target);
       if ('materialized' in node && 'query' in node && 'columns' in node) {
         const columns = node.columns as Name;
-        this.ctes.set(nameOf(node.name as Ident), columns.length ? columns.map(nameOf) : namesOf(node.query as Query));
+        this.ctes.set(nameOf(node.name as Ident), columns.length ? columns.map(nameOf) : this.projected(node.query as Query));
       }
       return node;
     });
@@ -136,10 +181,10 @@ export class Names {
     if (statement.k === 'update') {
       const fields = this.relation(statement.table.relation), resolve = resolver(fields);
       const assignments = statement.assignments.map(a => a.tuple ? a : { ...a, target: (a.target as Name).map(resolve) });
-      return this.expressions({ ...statement, assignments }, fields);
+      return this.expressions({ ...statement, assignments }, fields, target ? [target.name] : []);
     }
     if (statement.k === 'delete' && statement.from.length)
-      return this.expressions(statement, this.relation(statement.from[0].relation));
+      return this.expressions(statement, this.relation(statement.from[0].relation), target ? [target.name] : []);
     return statement;
   }
 }
