@@ -163,6 +163,21 @@ export const cases = [
   [`SELECT json_extract('{"0":"x"}', '$[0]'), json_extract_string('{"0":"x"}', '$.0'), json_extract('[1,2]', '/0')`, [[null,'x','1']]],
   [`SELECT json_extract('[1,2]', '/-1'), json_extract('[1,2]', '$[#-1]'), json_extract('[1,2]', '$[-0]')`, [[null,'2','1']]],
   [`SELECT json_extract('{"a.b":3}', 'a.b'), json_extract('{"a/b":{"~":[4]}}', '/a~1b/~0/0'), json_extract('[5]', '')`, [['3','4','[5]']]],
+  [String.raw`SELECT json_extract(j, '$'), json_extract(j, '$.id'), json_extract_string(j, '/id'),
+      json_type(j, 'id'), json_array_length(j, '$.id') FROM (VALUES
+      ('{"id":null,"id":2}'), ('{"id":[0,1],"id":[],"12":false,"2":true}'),
+      ('{"\u0069d":9007199254740993, "id":1}'), ('{"id":{"2":"b","1":"a","2":3},"id":true}')) t(j)`,
+    [['{"id":null,"id":2}','null',null,'NULL',0],
+      ['{"id":[0,1],"id":[],"12":false,"2":true}','[0,1]','[0,1]','ARRAY',2],
+      ['{"id":9007199254740993,"id":1}','9007199254740993','9007199254740993','UBIGINT',0],
+      ['{"id":{"2":"b","1":"a","2":3},"id":true}','{"2":"b","1":"a","2":3}','{"2":"b","1":"a","2":3}','OBJECT',0]]],
+  [`SELECT json_extract(j, '/a~1b/0'), (j::JSON -> 'a/b' ->> 0), json_extract(j, '$.items')
+    FROM (VALUES ('{"a/b":["a","b"],"a/b":[1],"items":[{"x":1,"x":2},{"x":3}]}')) t(j)`,
+    [['"a"','a','[{"x":1,"x":2},{"x":3}]']]],
+  [String.raw`SELECT json_extract(j, '$."\u0061"'), json_extract(j, '$."a\"b"'),
+      json_extract(j, '$.controls'), json_extract_string(j, '$.text')
+    FROM (VALUES ('{"a":1,"\\u0061":2,"a\"b":3,"controls":["\u001b","\\u001b"],"text":"{\"0:key\":4}"}')) t(j)`,
+    [['2','3',String.raw`["\u001B","\\u001b"]`, '{"0:key":4}']]],
   [`SELECT json_extract(doc, '$.id'), json_extract_string(doc, '$.id')::BIGINT, json_type(doc, '$.id')
     FROM (VALUES ('{"id":9007199254740993}'), ('{"id":9223372036854775807}'), ('{"id":-9223372036854775808}')) t(doc)`,
     [['9007199254740993',9007199254740993n,'UBIGINT'],['9223372036854775807',9223372036854775807n,'UBIGINT'],

@@ -52,8 +52,30 @@ function reviveNumber(_key: string, value: unknown, context: { source?: string }
   return tokens.rawJSON(Number.isInteger(value) && !text.includes('e') ? text + '.0' : text);
 }
 
+// JSON.parse keeps only the last occurrence of a name and enumerates array-index
+// names first. Give each member an ordinal before parsing. Match complete string
+// tokens so escaped quotes and colons inside a value stay untouched.
+function mapNames(json: string, map: (name: string) => string): string {
+  if (!json.includes('{')) return json;
+  return json.replace(/"(?:[^"\\]|\\.)*"(?:[ \t\r\n]*:)?/g,
+    token => token.endsWith(':') ? '"' + map(token.slice(1)) : token);
+}
+
+function originalName(name: string): string {
+  return name.slice(name.indexOf(':') + 1);
+}
+
+function renderJson(value: unknown): string {
+  const json = mapNames(JSON.stringify(value), originalName);
+  // DuckDB uses uppercase hex for control characters. Match escaped backslashes
+  // first so literal text such as "\\u001b" keeps its original spelling.
+  return json.replace(/\\\\|\\u00[01][a-f]/g, escape => escape.slice(0, -1) + escape.at(-1)!.toUpperCase());
+}
+
 function lookup(json: string, path: string | number | bigint): unknown {
-  let value: unknown = tokens.parse(json, reviveNumber);
+  let ordinal = 0;
+  const ordered = mapNames(json, name => ordinal++ + ':' + name);
+  let value: unknown = tokens.parse(ordered, reviveNumber);
   if (typeof path !== 'string') return Array.isArray(value) ? value.at(Number(path)) : undefined;
   if (path === '$' || path === '') return value;
   const pointer = path.startsWith('/');
@@ -65,7 +87,8 @@ function lookup(json: string, path: string | number | bigint): unknown {
     while (rest) {
       const m = /^(?:\."((?:[^"\\]|\\.)*)"|\.([^.[\]"]+)|\[(#?-\d+|\d+)\])/.exec(rest);
       if (!m) throw new DuckDBError('UNSUPPORTED', 'Unsupported JSON path ' + path);
-      keys.push(m[1] !== undefined ? JSON.parse('"' + m[1] + '"') : m[2] ?? Number(m[3].replace('#', '')));
+      // Quoted JSONPath names escape quotes and backslashes only.
+      keys.push(m[1] !== undefined ? m[1].replace(/\\(["\\])/g, '$1') : m[2] ?? Number(m[3].replace('#', '')));
       rest = rest.slice(m[0].length);
     }
   } else keys.push(path);
@@ -76,7 +99,12 @@ function lookup(json: string, path: string | number | bigint): unknown {
       if (typeof key === 'string') {
         if (!pointer || !/^(0|[1-9]\d*)$/.test(key)) return undefined;
       } else if (key < 0) key += value.length;
-    } else if (typeof key === 'number') return undefined;
+    } else {
+      if (typeof key === 'number') return undefined;
+      const member = Object.keys(value).find(name => originalName(name) === key);
+      if (member === undefined) return undefined;
+      key = member;
+    }
     if (!Object.hasOwn(value, key)) return undefined;
     value = (value as Record<string, unknown>)[key];
   }
@@ -88,7 +116,7 @@ function jsonExtractor(name: string, alias: string, asText: boolean) {
     run: (text, path: string | number | bigint) => {
       const value = lookup(text, path);
       if (asText && (value === null || typeof value === 'string')) return value;
-      return JSON.stringify(value) ?? null;
+      return value === undefined ? null : renderJson(value);
     } });
   // A numeric index selects an array item. The same digits as text select an object key.
   const { sig } = signature;
