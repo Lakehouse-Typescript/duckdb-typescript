@@ -6,7 +6,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/duckdb-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/duckdb-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/duckdb-typescript#readme",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/duckdb-typescript/issues"
   },
