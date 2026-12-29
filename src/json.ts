@@ -1,4 +1,4 @@
-import { extname } from 'node:path/posix';
+import { chunks, codecFor } from './file-list.js';
 import { DataType, type AnyFrame, type FileCompression, type FileStore, type SessionContext } from 'datafusion-typescript';
 import { ListingTable } from 'datafusion-typescript/engine';
 import { decompress } from 'datafusion-typescript/files';
@@ -7,24 +7,6 @@ import { DuckDBError } from './errors.js';
 
 type Layout = 'array' | 'lines';
 interface Input { path: string; layout: Layout; compression: FileCompression; store: FileStore; key: string }
-
-const codecs = new Map<string, FileCompression>([
-  ['gz', 'gzip'], ['zst', 'zstd'], ['zstd', 'zstd'], ['bz2', 'bzip2'], ['xz', 'xz'],
-]);
-
-// Probes use small reads. Execution reads larger chunks from the same store.
-async function* chunks(store: FileStore, path: string, signal: AbortSignal, size = 4096) {
-  signal.throwIfAborted();
-  const source = await store.open(path);
-  try {
-    for (let offset = 0; offset < source.size; offset += size) {
-      signal.throwIfAborted();
-      const chunk = await source.read(offset, Math.min(size, source.size - offset));
-      signal.throwIfAborted();
-      yield chunk;
-    }
-  } finally { await source.close?.(); }
-}
 
 async function detect(store: FileStore, path: string, compression: FileCompression, signal: AbortSignal): Promise<Layout> {
   const input = chunks(store, path, signal);
@@ -66,7 +48,7 @@ export async function scanJson(ctx: SessionContext, paths: string[], compression
       const path = url.origin + '/' + encoded;
       if (inputs.has(path)) continue;
       const codec = compression === undefined
-        ? codecs.get(extname(file.path).slice(1).toLowerCase()) ?? 'uncompressed'
+        ? codecFor(file.path)
         : listing.format.compression!;
       const layout = format === 'auto' ? await detect(store, file.path, codec, signal) : format;
       inputs.set(path, { path, layout, compression: codec, store, key: file.path });

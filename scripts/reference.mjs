@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open } from 'duckdb-typescript';
-import { cases } from '../test/cases.mjs';
+import { cases, overflowCases } from '../test/cases.mjs';
 
 const require = createRequire(import.meta.url);
 const { DuckDBInstance } = require(process.env.DUCKDB_REFERENCE ?? '@duckdb/node-api');
@@ -21,6 +21,11 @@ function comparable(v) {
 }
 
 const queries = cases.map(([sql]) => sql);
+queries.push(
+  'SELECT 42 AS tag, count(*) AS n FROM range(0) GROUP BY ALL',
+  'SELECT 1 AS tag FROM range(3) GROUP BY ALL',
+  'SELECT k, n, total FROM (SELECT random() AS r, i%2 AS k, count(*) AS n, sum(i) AS total FROM range(6) t(i) GROUP BY ALL) q ORDER BY k',
+);
 for (const size of [0, 1, 7, 2047, 2048, 2049, 8193, 50000]) {
   for (const groups of [1, 3, 29]) {
     const input = `SELECT i, i%${groups} AS k, CASE WHEN i%7=0 THEN NULL ELSE i END AS x FROM range(${size}) t(i)`;
@@ -64,11 +69,33 @@ const statements = [
   'ROLLBACK',
   { constraint: "INSERT INTO orders VALUES (6,'Berlin',9), (5,'Paris',5)" },
   { constraint: "INSERT INTO orders VALUES (8,'Berlin',-1)" },
+  { binder: "INSERT INTO orders VALUES (9,'Berlin',1) RETURNING count(*)" },
+  { binder: 'UPDATE orders SET amount=5 RETURNING row_number() OVER ()' },
+  { binder: 'DELETE FROM orders RETURNING (SELECT 1)' },
+  { binder: 'DELETE FROM orders RETURNING unnest([1,2])' },
   'FROM orders ORDER BY orderID',
   'TRUNCATE orders',
   'FROM totals ORDER BY city',
   'DROP VIEW totals',
   'DROP TABLE orders',
+  'CREATE TABLE items(id INT PRIMARY KEY, qty INT NOT NULL)',
+  'INSERT OR REPLACE INTO items VALUES (1,4),(1,NULL) RETURNING *',
+  'INSERT OR REPLACE INTO items VALUES (1,8),(1,NULL) RETURNING *',
+  { constraint: 'INSERT OR REPLACE INTO items VALUES (1,NULL),(1,7)' },
+  'INSERT OR REPLACE INTO items (id) VALUES (1) RETURNING *',
+  'CREATE TABLE keys_seen(id INT PRIMARY KEY, ref VARCHAR UNIQUE)',
+  "INSERT INTO keys_seen VALUES (1,'a')",
+  "INSERT OR IGNORE INTO keys_seen VALUES (2,'a'),(2,'b') RETURNING *",
+  "INSERT OR IGNORE INTO keys_seen VALUES (2,'b'),(2,'a') RETURNING *",
+  'FROM keys_seen ORDER BY id',
+  'CREATE TABLE assignments(id INT PRIMARY KEY, qty TINYINT DEFAULT 2.5, account BIGINT, flag HUGEINT DEFAULT true)',
+  "INSERT INTO assignments (account,id) VALUES ('9007199254740993.5','0x1') RETURNING *",
+  'INSERT INTO assignments BY NAME SELECT 2 AS id, 2.5::DOUBLE AS qty, false AS flag RETURNING *',
+  'INSERT INTO assignments (id,qty) SELECT 3, x+y FROM (VALUES (1.1,2.4)) a(x,y) RETURNING *',
+  "UPDATE assignments SET qty=-2.5, flag=qty>0, account='-0.5' WHERE id=2 RETURNING *",
+  'UPDATE assignments SET qty=127.5 WHERE id=4',
+  { constraint: 'INSERT INTO assignments (id) VALUES (4.5),(5.1)' },
+  'FROM assignments ORDER BY id',
 ];
 const dir = await mkdtemp(join(tmpdir(), 'duckdb-reference-'));
 try {
@@ -84,10 +111,16 @@ try {
       process.exitCode = 1;
     }
   }
+  for (const sql of overflowCases) {
+    await assert.rejects(connection.runAndReadAll(sql), /overflow|out of range/i, sql);
+    await assert.rejects(db.query(sql), { code: 'EXECUTION', message: /overflow|HUGEINT range/i }, sql);
+  }
+  console.log(overflowCases.length, 'integer overflow checks matched');
   for (const sql of statements) {
     if (typeof sql === 'object') {
-      await assert.rejects(connection.runAndReadAll(sql.constraint), /constraint/i);
-      await assert.rejects(db.query(sql.constraint), { code: 'CONSTRAINT' });
+      const text = sql.binder ?? sql.constraint;
+      await assert.rejects(connection.runAndReadAll(text), sql.binder ? /binder/i : /constraint/i);
+      await assert.rejects(db.query(text), { code: sql.binder ? 'BINDER' : 'CONSTRAINT' });
       continue;
     }
     const expected = await connection.runAndReadAll(sql);
@@ -102,6 +135,30 @@ try {
     DATE '2026-01-01' AS day, [i,i+1] AS pair FROM range(4097) t(i)`;
   const expected = comparable((await connection.runAndReadAll(input + ' ORDER BY id')).getRowsJS());
   const quote = path => "'" + path.replaceAll("'", "''") + "'";
+  const early = join(dir, 'orders-1.csv'), late = join(dir, 'orders-2.csv');
+  await writeFile(early, 'id,sku,price,qty\n9007199254740992,001,100,2\n9007199254740993,1,15,2\n');
+  await writeFile(late, 'price,SKU,id,qty,tax\n7,003,9007199254740994,3,4\n');
+  const batches = `read_csv([${quote(early)}, ${quote(late)}], header=true, union_by_name=true, filename='origin')`;
+  const csvQueries = [
+    `SELECT * FROM ${batches} ORDER BY id`,
+    `SELECT sku, price * qty AS subtotal, subtotal + coalesce(tax,0) AS total FROM ${batches} ORDER BY id`,
+    `SELECT origin, count(*) AS n, sum(price * qty) AS cents FROM ${batches} GROUP BY origin ORDER BY origin`,
+    `FROM read_csv(${quote(early)}, header=true, all_varchar=true, filename=true) ORDER BY id`,
+    `FROM read_csv(${quote(early)}, header=false, all_varchar=true) ORDER BY column0`,
+  ];
+  for (const sql of csvQueries) {
+    const native = await connection.runAndReadAll(sql);
+    const actual = await db.query(sql);
+    assert.deepEqual(actual.columnNames(), native.columnNames(), sql);
+    assert.deepEqual(comparable(actual.getRowsJS()), comparable(native.getRowsJS()), sql);
+  }
+  console.log(csvQueries.length, 'CSV scans matched identifiers, source files and calculated columns');
+  for (const sql of ['SELECT random() AS n, n + 1 AS next_n', 'SELECT random() AS n WHERE n > 0.5',
+    'SELECT random() AS n FROM range(3) ORDER BY n+1']) {
+    await assert.rejects(connection.runAndReadAll(sql), /side effects/i);
+    await assert.rejects(db.query(sql), { code: 'BINDER', message: /side effects/ });
+  }
+  console.log('3 volatile alias checks matched');
   const json = join(dir, 'payouts.jsonl');
   await writeFile(json, [
     '{"id":9223372036854775808,"qty":3}', '{"id":9223372036854775809,"qty":4}',

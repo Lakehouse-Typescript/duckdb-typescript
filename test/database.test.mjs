@@ -26,6 +26,44 @@ test('percentage limits bind parameters, stream in order and round down before o
   assert.deepEqual(await Array.fromAsync(db.stream('FROM range(9) LIMIT 25%')), [{ range: 0 }, { range: 1 }]);
 });
 
+test('ordered percentage limits use the current snapshot and the exact filtered cardinality', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE orders AS SELECT i AS id, (i*7)%11 AS amount FROM range(10000) t(i)');
+  const stmt = await db.prepare('SELECT id AS n FROM orders ORDER BY amount DESC, id LIMIT ?% OFFSET ?');
+  t.after(() => stmt.close());
+  const top = n => db.all('SELECT id AS n FROM orders ORDER BY amount DESC, id LIMIT ? OFFSET 2', [n]);
+  assert.deepEqual(await stmt.all([0.05, 2]), await top(5));
+  await db.exec('BEGIN; DELETE FROM orders WHERE id >= 4000');
+  assert.deepEqual(await stmt.all([0.05, 2]), await top(2));
+  await db.exec('ROLLBACK');
+  assert.deepEqual(await stmt.all([0.05, 2]), await top(5));
+  assert.deepEqual(await db.all('FROM orders WHERE id<7 ORDER BY id DESC LIMIT 30%'),
+    [{ id: 6, amount: 9 }, { id: 5, amount: 2 }]);
+  assert.equal((await db.all('SELECT amount, count(*) FROM orders GROUP BY amount LIMIT 20%')).length, 2);
+});
+
+test('merged keys follow the live schema and leave qualified references on their original side', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec(`CREATE TABLE l("ID" INT, item VARCHAR); INSERT INTO l VALUES (1,'pen'),(2,'tea');
+    CREATE TABLE r(id INT, qty INT); INSERT INTO r VALUES (2,5),(3,7)`);
+  const stmt = await db.prepare('SELECT * FROM l FULL JOIN r USING (Id) WHERE id>=? ORDER BY iD');
+  t.after(() => stmt.close());
+  assert.deepEqual(await stmt.all([1]), [
+    { ID: 1, item: 'pen', qty: null }, { ID: 2, item: 'tea', qty: 5 }, { ID: 3, item: null, qty: 7 },
+  ]);
+  assert.deepEqual(await db.get('SELECT l.id AS old, r.id AS new FROM l FULL JOIN r USING(id) WHERE id=3'),
+    { old: null, new: 3 });
+  await db.exec('DROP TABLE r; CREATE TABLE r("Id" INT, units INT); INSERT INTO r VALUES(4,9)');
+  assert.deepEqual(await stmt.all([3]), [{ ID: 4, item: null, units: 9 }]);
+  await assert.rejects(db.query('FROM l NATURAL JOIN range(2) x(k)'), { code: 'BINDER' });
+  await assert.rejects(db.query('FROM l FULL JOIN r USING(l.id)'), { code: 'PARSER' });
+  const mixed = " FROM (VALUES(1::INT)) a(k) FULL JOIN (VALUES('01')) b(k) USING(k)";
+  await assert.rejects(db.query('SELECT k' + mixed), { code: 'BINDER' });
+  assert.deepEqual(await db.all('SELECT a.k AS n,b.k AS label' + mixed), [{ n: 1, label: '01' }]);
+});
+
 test('mixed-case fields keep their spelling across registrations, SQL and aliases', async t => {
   const db = await open();
   t.after(() => db.close());

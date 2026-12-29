@@ -1,4 +1,64 @@
+export const overflowCases = [
+  'SELECT 127::TINYINT + 1',
+  'SELECT (-32768)::SMALLINT - 1',
+  'SELECT 2147483647::INTEGER + 1::INTEGER',
+  'SELECT 2147483647 + 1',
+  'SELECT x + 1 FROM (VALUES (2147483647), (1)) t(x)',
+  'SELECT n + 1 FROM (SELECT 2147483647 AS n) t',
+  'SELECT 9223372036854775807::BIGINT + 1',
+  'SELECT 3037000500::BIGINT * 3037000500::BIGINT',
+  "SELECT -x FROM (VALUES ('-9223372036854775808'::BIGINT)) t(x)",
+  'SELECT 128::UTINYINT * 2',
+  'SELECT 65535::USMALLINT + 1',
+  'SELECT 0::UINTEGER - 1',
+  "SELECT '18446744073709551615'::UBIGINT + 1",
+  "SELECT '170141183460469231731687303715884105727'::HUGEINT + 1",
+  "SELECT -x FROM (VALUES ('-170141183460469231731687303715884105728'::HUGEINT)) t(x)",
+];
+
 export const cases = [
+  ["SELECT * ILIKE 'net%' FROM (VALUES(1,2,3)) s(net_eur,fee,net_usd)", [[1,3]]],
+  ["SELECT * GLOB 'qty[0-9]' FROM (VALUES(1,2,3)) s(qty1,id,qty2)", [[1,3]]],
+  ['SELECT * EXCLUDE b RENAME a AS id FROM (VALUES(2,3),(1,8)) s(a,b) ORDER BY id', [[1],[2]]],
+  ['SELECT COLUMNS(* EXCLUDE a RENAME b AS id) FROM (VALUES(1,2,3)) s(a,b,c)', [[2,3]]],
+  ['SELECT * FROM range(3) a(k) FULL JOIN range(2,5) b(k) USING(k) SEMI JOIN range(3,5) c(k) USING(k) ORDER BY k', [[3],[4]]],
+  [`SELECT INTEGER '1.5', TINYINT '1e2', UINTEGER '0xffff_ffff',
+      INT128 '9_007_199_254_740_993.5', UINT8 '0b1111', CAST('2.5' AS INT1), INT1 '2.5'`,
+    [[2, 100, 4294967295, 9007199254740994n, 15, 3, 3]]],
+  [`SELECT typeof(1::INT8), typeof(1::UINT8), typeof(1::INT16), typeof(1::INT32),
+      typeof(1::INT64), typeof(1::INT128), typeof(1::UINT32), typeof(1::UINT64)`,
+    [['BIGINT', 'UTINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'UINTEGER', 'UBIGINT']]],
+  [`SELECT CAST(v::DECIMAL(15,3) AS BIGINT), CAST(v::DECIMAL(30,3) AS BIGINT)
+      FROM (VALUES ('-999999999999.500'), ('-0.499'), ('0.500'), ('999999999999.999'), (NULL)) s(v)
+      ORDER BY v::DECIMAL(15,3)`,
+    [[-1000000000000,-1000000000000], [0,0], [1,1], [1000000000000,1000000000000], [null,null]]],
+  [`SELECT CAST('1.5' AS BIGINT), CAST('-1.5' AS INTEGER), '1e2'::BIGINT, '0x10'::BIGINT,
+      CAST('1_2.5' AS UINTEGER), '0B101_001'::USMALLINT, CAST('  +.5e1  ' AS SMALLINT)`,
+    [[2, -2, 100, 16, 13, 41, 5]]],
+  [`SELECT TRY_CAST(v AS TINYINT), TRY_CAST(v AS UTINYINT) FROM (VALUES
+      (0, '127.49'), (1, '127.5'), (2, '-128.49'), (3, '-128.5'), (4, '-0.4'), (5, '0xF_F'),
+      (6, '255.5'), (7, '1e-2'), (8, '1__2'), (9, '0x_1'), (10, '1e+'), (11, NULL)) t(i,v) ORDER BY i`,
+    [[127,127],[null,128],[-128,null],[null,null],[0,null],[null,255],
+      [null,null],[0,0],[null,null],[null,null],[null,null],[null,null]]],
+  [`SELECT '90071992547409935e-1'::BIGINT, '9223372036854775807.4'::BIGINT,
+      TRY_CAST('9223372036854775807.5' AS BIGINT), '-9223372036854775808.4'::BIGINT,
+      '18446744073709551615.4'::UBIGINT, TRY_CAST('18446744073709551615.5' AS UBIGINT)`,
+    [[9007199254740994n, 9223372036854775807n, null, -9223372036854775808n, 18446744073709551615n, null]]],
+  [`SELECT '0x7fffffffffffffffffffffffffffffff'::HUGEINT, '-170141183460469231731687303715884105727.5'::HUGEINT,
+      TRY_CAST('170141183460469231731687303715884105727.5' AS HUGEINT),
+      TRY_CAST('-170141183460469231731687303715884105728.5' AS HUGEINT)`,
+    [[(1n << 127n) - 1n, -(1n << 127n), null, null]]],
+  [`SELECT typeof(1::TINYINT + 1), typeof(1::SMALLINT + 100000), typeof(3 + 5),
+      typeof(1::UINTEGER + 1::INTEGER), typeof(1::UBIGINT + 1::BIGINT)`,
+    [['TINYINT', 'INTEGER', 'INTEGER', 'BIGINT', 'HUGEINT']]],
+  [`SELECT 2147483647::INTEGER + 1::BIGINT, 1::BIGINT + '18446744073709551615'::UBIGINT,
+      '170141183460469231731687303715884105727'::HUGEINT * 1`,
+    [[2147483648, 18446744073709551616n, (1n << 127n) - 1n]]],
+  [`SELECT CASE WHEN x < 127 THEN x + 1 END, -x
+    FROM (VALUES (NULL::TINYINT), (0::TINYINT), (127::TINYINT)) t(x) ORDER BY x`,
+    [[1,0], [null,-127], [null,null]]],
+  [`SELECT CASE WHEN false THEN '170141183460469231731687303715884105727'::HUGEINT + 1 ELSE 0 END`, [[0]]],
+  ['SELECT i+1 AS k, count(*) FROM range(3) t(i) GROUP BY ROLLUP(i+1) ORDER BY k', [[1,1],[2,1],[3,1],[null,3]]],
   ["SELECT SUM(COLUMNS('^a')) FROM (VALUES(1,2,3),(4,5,6)) s(abc,def,aze)", [[5,9]]],
   ["SELECT COLUMNS(['aze','ABC']) FROM (VALUES(1,2,3)) s(abc,def,aze)", [[1,3]]],
   ['SELECT count(COLUMNS(* EXCLUDE (b))) FROM (VALUES (1,2,3),(NULL,5,6)) s(a,b,c)', [[1,2]]],
@@ -6,6 +66,30 @@ export const cases = [
   ['FROM range(7) LIMIT 50% OFFSET 2', [[2],[3],[4]]],
   ['FROM range(7) LIMIT 33.3%', [[0],[1]]],
   ['FROM range(7) LIMIT 0%', []],
+  [`SELECT k, a.k AS left_key, b.k AS right_key
+      FROM range(3) a(k) FULL JOIN range(2,5) b(k) USING(k) ORDER BY k`,
+    [[0,0,null], [1,1,null], [2,2,2], [3,null,3], [4,null,4]]],
+  [`SELECT * FROM (VALUES ('a',1,4),('b',2,6)) x(tenant,id,old)
+      FULL JOIN (VALUES ('b',2,7),('b',3,8)) y(tenant,id,new) USING(tenant,id) ORDER BY ALL`,
+    [['a',1,4,null], ['b',2,6,7], ['b',3,null,8]]],
+  [`SELECT k, count(*) AS n FROM (VALUES (1),(2),(NULL)) a(k)
+      FULL JOIN (VALUES (2),(3),(NULL)) b(k) USING(k) GROUP BY k ORDER BY k`,
+    [[1,1], [2,1], [3,1], [null,2]]],
+  [`SELECT k, sum(k) OVER (ORDER BY k) AS running FROM range(3) a(k)
+      FULL JOIN range(2,5) b(k) USING(k) ORDER BY k DESC LIMIT 2`, [[4,10], [3,6]]],
+  [`SELECT sum(k), count(k), max(k) FROM range(3) a(k)
+      RIGHT JOIN range(2,5) b(k) USING(k) WHERE k >= 3`, [[7,2,4]]],
+  [`SELECT * FROM range(3) a(k) FULL JOIN range(2,5) b(k) USING(k)
+      JOIN range(4,6) c(k) USING(k) ORDER BY k`, [[4]]],
+  [`SELECT * FROM (VALUES (1,'a'),(2,'b')) a(k,x)
+      FULL JOIN (VALUES (2,4),(3,8),(3,6)) b(k,y) USING(k)
+      ORDER BY a.k DESC NULLS FIRST, b.y`, [[3,null,6], [3,null,8], [2,'b',4], [1,'a',null]]],
+  [`SELECT * REPLACE(100-k AS k) FROM range(3) a(k)
+      FULL JOIN range(2,5) b(k) USING(k) ORDER BY k+1 DESC LIMIT 3`, [[96], [97], [98]]],
+  [`SELECT * FROM (SELECT 1 AS k) NATURAL FULL JOIN (SELECT 2 AS k) ORDER BY k`, [[1], [2]]],
+  [`SELECT * FROM range(3) a(k) NATURAL RIGHT JOIN range(2,5) b(k) ORDER BY ALL`, [[2], [3], [4]]],
+  [`SELECT * FROM range(2) a(k) FULL JOIN range(1,3) b(k) USING(k)
+      UNION ALL SELECT 4 ORDER BY ALL`, [[0], [1], [2], [4]]],
   ['SELECT sum(i) AS n, sum(i)::VARCHAR AS s FROM (VALUES(9223372036854775807::BIGINT),(1)) t(i)', [[9223372036854775808n, '9223372036854775808']]],
   ['SELECT sum(i) OVER (ORDER BY i) AS n FROM (VALUES(9223372036854775807::BIGINT),(1)) t(i) ORDER BY i', [[1], [9223372036854775808n]]],
   ['SELECT k, sum(i) AS n FROM (VALUES(1,9223372036854775807::BIGINT),(1,1),(2,NULL)) t(k,i) GROUP BY k ORDER BY k', [[1,9223372036854775808n],[2,null]]],

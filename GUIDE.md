@@ -22,6 +22,8 @@ Bind values with `?` or numbered `$1` parameters and an array, or `$name` parame
 
 Use `bigint` for integers outside JavaScript's safe range. Fractional numbers bind as decimals through 76 decimal places. Smaller fractions that require more places bind as `DOUBLE`, including `Number.MIN_VALUE`.
 
+In SQL, exponent literals such as `1e-7` and `1.5E+308` use `DOUBLE`. Use a plain literal such as `1.50` for a fixed-scale decimal. A mixed comparison uses `DOUBLE`, while a direct `INSERT` converts each row to its destination column type.
+
 For JSON extraction, bind an integer to select an array element or a string to select a key or path. For example, `-1` selects the last item and `'1'` selects the object key named `1`.
 
 To try a prepared statement, place this block inside the quick start's `try` block, just after `db.register`.
@@ -53,6 +55,27 @@ console.log(await db.get('SELECT count(*) AS n FROM orders_copy')); // { n: 3 }
 ```
 
 ## Files
+
+### Combine CSV exports
+
+An older file has the columns `sku,price,qty`. A newer file puts `qty` first
+and adds `tax`. Read both by name and keep the file path for each line.
+The query uses the original SKU spelling, including leading zeros.
+
+```ts
+const lines = await db.all(`
+  SELECT sku, price * qty AS subtotal, subtotal + coalesce(tax, 0) AS total, origin
+  FROM read_csv(?, union_by_name=true, filename='origin', sample_size=-1)
+  ORDER BY sku, origin
+`, [['orders-1.csv', 'orders-2.csv.gz']]);
+```
+
+For an order with `sku=001`, `price=100` and `qty=2`, the first file returns
+`'001'` and a total of `200`. The same order with `tax=10` returns `210`.
+For a text-only import, use `all_varchar=true` and cast the arithmetic
+columns to the types you want.
+
+### Read and write Parquet
 
 With the quick start's `orders` table still registered, write it to Parquet and stream the totals back from disk.
 
@@ -95,13 +118,21 @@ Use `{ externalAccess: false }` to restrict SQL to the database and registered d
 
 **Database files.** `DuckDB.open('shop.dtsdb')` opens or creates a package-specific snapshot. By default each commit writes a checksummed replacement containing Arrow IPC streams, table definitions, views and macros. The file holds a complete database that loads into memory. A local writer owns a sidecar lock until close. `{ readOnly: true }` opens the last committed snapshot for reading. For native DuckDB databases, use DuckDB to export tables to Parquet, then read those files here. The two database formats are separate.
 
+Writers resolve symbolic links to the same database and take one local
+lock. Open hard-linked files with `{ readOnly: true }`. Close the writer before
+restoring a backup. If the lock owner or database file changes while the writer
+is open, reopen the database and review its current rows before retrying.
+Recovery checks the owner of any interrupted lock takeover.
+
 **Incremental commits.** Choose `await DuckDB.open('shop.dtsdb', { persistence: 'incremental' })`
 for frequent changes to a small part of a database. Each commit compares the
 serialized snapshot in memory and appends the changed 4 KiB pages to a
 checksummed journal in the same file. A local 50,000-row ledger test wrote
 7,150 bytes for a one-row update to an 802,725-byte file. The size depends on
 the Arrow layout. A change that shifts many pages can approach a full write.
-Allow memory for the previous and current encoded snapshots. Each snapshot
+Unchanged tables reuse their encoded Arrow streams. A large unchanged
+prefix can also reuse its checksum state. Allow memory for the previous and
+current encoded snapshots. Each snapshot
 and journal record fits in a 32-bit length field.
 
 Readers open the latest complete commit. A writer trims an interrupted final
@@ -201,6 +232,8 @@ try {
 
 Individual statements in a script commit as they succeed. Use `BEGIN`, `COMMIT` and `ROLLBACK` for explicit transaction control. Writers on separate tables can commit independently. Two overlapping transactions writing the same table produce a `DuckDBError` with code `CONFLICT` for the later commit. Retry the complete transaction against a fresh snapshot. File exports take effect separately from catalog transactions.
 
+After a SQL error, use `ROLLBACK` and begin a fresh transaction to retry the complete operation. A `COMMIT` on an aborted transaction rolls it back and reports `TRANSACTION`. In a callback, await each operation before returning. A query error rolls back the callback's writes even when the callback catches the error.
+
 ### Replay a batch
 
 Use a primary key or unique constraint to identify a previously imported row.
@@ -220,6 +253,13 @@ Supply every column of the chosen key in any order. The first occurrence
 of each new key wins. A new order that reuses an existing receipt raises
 a constraint error and rolls back the statement. Use `ON CONFLICT DO NOTHING`
 to skip conflicts on any unique key.
+
+For a table with one conflict key, use `INSERT OR REPLACE` to update
+matching rows and append new ones. The first occurrence of a key in the
+batch wins. A matching row keeps its omitted columns, and a new row uses
+their defaults. Checks run on the selected rows after those values are
+filled in. The index locates each match so unchanged Arrow batches stay
+shared with readers. Use `ORDER BY` for a specific result order.
 
 ## Values and execution options
 

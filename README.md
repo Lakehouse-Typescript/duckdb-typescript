@@ -1,12 +1,12 @@
-# DuckDB TypeScript — Embedded analytical SQL for Node.js
+# DuckDB TypeScript
 
-Run DuckDB-style SQL over JavaScript objects, Parquet, CSV, JSON and Arrow. This independent TypeScript implementation uses [DataFusion](https://www.npmjs.com/package/datafusion-typescript) for query planning and columnar execution. Use the embedded API or start a SQL shell.
+Query JavaScript objects and Parquet, CSV, JSON or Arrow data with DuckDB-style SQL. Run a query from the Node.js API or the SQL shell. This independent TypeScript implementation uses [DataFusion](https://www.npmjs.com/package/datafusion-typescript) for query planning and columnar execution.
 
 Node.js 22.18+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/duckdb-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/duckdb-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-From the checkout, build the package and run the [orders example](examples/orders.ts).
+Try both interfaces from the repository root. The [orders example](examples/orders.ts) groups sales by city in TypeScript. The last command runs a query in the shell.
 
 ```sh
 npm ci
@@ -15,7 +15,11 @@ node examples/orders.ts
 node dist/cli.js -json -c "SELECT sum(i) AS total FROM range(10) t(i)"
 ```
 
-The shell prints `[{"total":45}]`. The orders example groups sales by city and returns Oslo with 26 and Paris with 21. To try a different threshold, save the following as `sales.mts` and run `node sales.mts`.
+Oslo’s two orders add up to `26`. Paris has one order for `21`. The shell sums the integers 0–9 and prints `[{"total":45}]`.
+
+### Filter orders by amount
+
+Save this as `sales.mts` in the repository root and run `node sales.mts`. Start with `minimum = 10` to reproduce the totals above.
 
 ```ts
 import { DuckDB } from 'duckdb-typescript';
@@ -43,6 +47,8 @@ try {
 }
 ```
 
-The template binds `minimum` as a query parameter. To inspect column names, types and nullability, read `report.columns`. For a separate project, install the archive produced by `npm pack`.
+Change `minimum` to `14` and run the file again. Only the larger Oslo order qualifies, so Oslo’s total drops to `14` and Paris stays at `21`. The SQL template binds `minimum` as a query parameter.
+
+Read `report.columns` to inspect column names, types and nullability. To use the package in another project, install the archive produced by `npm pack`.
 
 [Iceberg and Delta Lake](GUIDE.md#query-iceberg-and-delta-lake) · [SQL guide](GUIDE.md) · [Arrow exchange](GUIDE.md#exchange-arrow-data) · [Examples](examples) · [Development](GUIDE.md#development)

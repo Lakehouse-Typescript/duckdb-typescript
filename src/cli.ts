@@ -7,7 +7,7 @@ import { DuckDBError } from './errors.js';
 import { type QueryResult } from './result.js';
 import { splitSQL, tokens } from './sql.js';
 
-const help = `duckdb-ts [database.dtsdb] [options]
+const help = `Usage: duckdb-ts [database.dtsdb] [options]
   -c, --command SQL  Run SQL and exit. Repeat for multiple commands.
   -f, --file FILE    Run a SQL script. Use - for standard input.
   -json, -csv, -list, -table   Choose output format.
@@ -17,7 +17,10 @@ const help = `duckdb-ts [database.dtsdb] [options]
   -v, --version      Print the package version.
 
 Use an interactive terminal for the shell, or pipe SQL through standard input.
-With no database path, the session runs in memory.`;
+With no database path, the session runs in memory.
+
+Example:
+  duckdb-ts -json -c "SELECT 1 AS id"`;
 const commands = '.tables   .schema TABLE   .mode table|csv|json|list   .headers on|off   .quit';
 const modes = ['table', 'json', 'csv', 'list'];
 interface Output { mode: string; header: boolean }
@@ -138,7 +141,7 @@ async function main(args: string[]) {
       if (++i === args.length) throw new Error('Expected a value after ' + arg);
       actions.push({ file: arg === '-f' || arg === '--file', text: args[i] });
     } else if (!path && !arg.startsWith('-')) path = arg;
-    else throw new Error('Unknown argument ' + arg);
+    else throw new Error(`Unknown argument ${arg}. Run duckdb-ts --help for usage.`);
   }
   await using db = await DuckDB.open(path, { readOnly, dates: 'string' });
   if (!actions.length) return await shell(db, output, !!stdin.isTTY);

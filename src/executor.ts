@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { DataFrame, Schema, SessionContext, type AnyFunction, type Parameters, type Row } from 'datafusion-typescript';
-import { Engine, MemTable, MemorySchema, TableRef, type LogicalPlan, type Statement } from 'datafusion-typescript/engine';
+import { DataFrame, DataType, Schema, SessionContext, type AnyFunction, type Parameters, type Row } from 'datafusion-typescript';
+import { Engine, MemTable, MemorySchema, nodes, plans, TableRef, type LogicalPlan, type Statement } from 'datafusion-typescript/engine';
 import type { StoreRegistration } from './stores.js';
 import { checkWrite, copyTable, keyOf, newTable, parts, rowCount, schemaOf, tableKey, validate,
-  type Catalog, type Entries, type Entry, type Table } from './catalog.js';
+  type Catalog, type Entries, type Entry, type Table, type WriteDelta } from './catalog.js';
+import { promoteDoubles } from './numeric-promotion.js';
 import { adapt } from './dialect.js';
+import { checkedArithmetic } from './arithmetic.js';
+import { parseStars } from './wildcard.js';
 import { columnSyntax } from './columns.js';
 import { expandMacros, extractChecks, parseMacro, type Check, type MacroStatement } from './definitions.js';
 import { defaultText, metadata } from './metadata.js';
@@ -12,10 +15,11 @@ import { Names, ObjectNames } from './names.js';
 import { DuckDBError } from './errors.js';
 import { parseCopy, resolveFiles, writeFile, type Copy } from './files.js';
 import { installFunctions } from './functions.js';
-import { bindConflict, conflictTarget, indexed, insert, modify, type Conflict, type Mutation } from './mutations.js';
+import { wideInteger } from './hugeint.js';
+import { bindConflict, conflictTarget, indexed, insert, modify, updatedColumns, type Conflict, type Mutation } from './mutations.js';
 import { parseReshape, pivotSource, reshapeSQL, type Reshape } from './reshape.js';
 import { changed, columnsOf, empty, QueryResult, rowsOf, sqlType, type ResultOptions } from './result.js';
-import { bind, edit, fold, ident, nameOf, normalizeSQL, tokens, transform, type Of, type Expr, type Ident } from './sql.js';
+import { bind, cast, edit, fold, ident, nameOf, normalizeSQL, tokens, transform, type Of, type Expr, type Ident } from './sql.js';
 
 export interface Options extends ResultOptions {
   readOnly?: boolean;
@@ -60,9 +64,20 @@ export interface Prepared {
 
 const unsupported = (what: string): never => { throw new DuckDBError('UNSUPPORTED', 'Unsupported ' + what); };
 
-function hasSubquery(node: unknown): boolean {
+// A plain projection and sort keep the exact cardinality of the current
+// snapshot. A known LIMIT lets the planner keep just the best rows.
+function inputRows(plan: LogicalPlan): number | undefined {
+  if (plan.kind === 'subqueryAlias' || (plan.kind === 'sort' && plan.fetch === null)) return inputRows(plan.input);
+  if (plan.kind === 'projection' && plan.exprs.every(e => e.kind === 'column' ||
+      (e.kind === 'alias' && e.expr.kind === 'column'))) return inputRows(plan.input);
+  if (plan.kind === 'tableScan' && plan.source instanceof MemTable && !plan.filters.length &&
+      plan.fetch === null && !plan.skip) return rowCount(plan.source);
+  return undefined;
+}
+
+function contains(node: unknown, kind: 'fullQuery' | 'values'): boolean {
   return !!node && typeof node === 'object' &&
-    (('k' in node && node.k === 'fullQuery') || Object.values(node).some(hasSubquery));
+    (('k' in node && node.k === kind) || Object.values(node).some(child => contains(child, kind)));
 }
 
 function describe(schema: Schema, table?: Table, pragma = false): QueryResult {
@@ -130,7 +145,9 @@ export class Executor implements AsyncDisposable {
     if (['INSERT', 'UPDATE', 'DELETE'].includes(top[0]?.upper)) {
       const clause = top.find(t => t.upper === 'RETURNING');
       if (clause) {
-        returning = this.engine.parseOne('SELECT ' + sql.slice(clause.end) + '\nFROM __affected') as Of<'query'>;
+        returning = parseStars(this.engine, 'SELECT ' + sql.slice(clause.end) + '\nFROM __affected') as Of<'query'>;
+        if (returning.query.body.k !== 'select' || returning.query.body.distinct !== 'none')
+          throw new DuckDBError('PARSER', 'Expected a list of RETURNING expressions');
         sql = sql.slice(0, clause.start);
         top = top.slice(0, top.indexOf(clause));
       }
@@ -180,7 +197,7 @@ export class Executor implements AsyncDisposable {
         percent = true;
       }
     }
-    const parsed = this.engine.parseOne(sql);
+    const parsed = parseStars(this.engine, sql);
     if (percent && parsed.k !== 'query') return unsupported('percentage limit on a write');
     const plan = { statement: parsed, returning, pragma, byName, conflict, reshape, checks, percent };
     if (to && parsed.k !== 'query') throw new DuckDBError('PARSER', 'COPY TO expects a query');
@@ -204,7 +221,7 @@ export class Executor implements AsyncDisposable {
       if (visiting.has(key)) throw new DuckDBError('BINDER', 'Recursive view ' + parts(key)[1]);
       visiting.add(key);
       const view = await this.resolve(entry.definition, visiting);
-      await this.engine.sql(view);
+      await this.engine.begin(await this.plan(view));
       visiting.delete(key);
       this.loadedViews.add(key);
     }
@@ -212,6 +229,10 @@ export class Executor implements AsyncDisposable {
     const files = await resolveFiles(this.ctx, tables, this.env.options.externalAccess !== false, this.signal);
     const names = new Names(this.ctx);
     return adapt(names.bind(files), names);
+  }
+
+  private async plan(statement: Statement) {
+    return checkedArithmetic(promoteDoubles(await this.ctx.state.plan(statement)), this.ctx.state.functions.scalar);
   }
 
   private frame(plan: LogicalPlan) {
@@ -227,13 +248,15 @@ export class Executor implements AsyncDisposable {
       if (!(portion >= 0 && portion <= 100) || !Number.isSafeInteger(skip) || skip < 0)
         throw new DuckDBError('BINDER', 'Expected a limit between 0% and 100% and a nonnegative integer offset');
       const source = await this.read({ ...statement, query: { ...statement.query, limit: null, offset: null } });
+      const known = inputRows(source.plan);
+      if (known !== undefined) return source.limit(Math.floor(known * portion / 100), skip);
       // Use a single evaluation for both the cardinality and the returned rows.
       const cached = await source.cache({ signal: this.signal });
       const count = await cached.count({ signal: this.signal });
       return cached.limit(Math.floor(count * portion / 100), skip);
     }
     const input = reshape?.kind === 'pivot' ? pivotSource(statement) : statement;
-    const plan = await this.ctx.state.plan(await this.resolve(input));
+    const plan = await this.plan(await this.resolve(input));
     if (['ddl','dml','copy','statement'].includes(plan.kind)) return unsupported('writes inside a query');
     const frame = this.frame(plan);
     if (!reshape) return frame;
@@ -255,11 +278,11 @@ export class Executor implements AsyncDisposable {
     else this.catalog = { ...this.catalog, entries };
   }
 
-  private async validate(entry: Table, name: string) {
+  private async validate(entry: Table, name: string, delta?: WriteDelta) {
     checkWrite(entry.table);
-    validate(entry.table, name);
+    validate(entry.table, name, delta);
     if (!entry.checks?.length) return;
-    this.ctx.register('__checked', entry.table);
+    this.ctx.register('__checked', delta ? new MemTable(entry.table.schema, [delta.batches]) : entry.table);
     for (const check of entry.checks) {
       const query = this.engine.parseOne('SELECT 1 FROM __checked LIMIT 1') as Of<'query'>;
       const body = query.query.body;
@@ -282,7 +305,7 @@ export class Executor implements AsyncDisposable {
       throw new DuckDBError('CATALOG', 'Cannot replace a different object type');
     const definition = { ...s, temporary: false, orReplace: true, ifNotExists: false };
     const statement = await this.resolve(definition);
-    await this.engine.sql(statement);
+    await this.engine.begin(await this.plan(statement));
     const provider = await this.ctx.state.schema(new TableRef(name, schema)).table(name);
     if (!provider) throw new DuckDBError('CATALOG', 'Missing new table ' + name);
     if (definition.k === 'createView') {
@@ -334,28 +357,56 @@ export class Executor implements AsyncDisposable {
       const d = entry.definition?.columns[i]?.options.find(o => o.k === 'default');
       return d?.k === 'default' ? d.expr : { k: 'value', value: { k: 'null' } };
     };
-    const isDefault = (e: Expr) => e.k === 'ident' && !e.id.quote && nameOf(e.id) === 'default';
+    const assignment = (e: Expr, i: number): Expr => {
+      if (e.k === 'ident' && !e.id.quote && nameOf(e.id) === 'default') e = fallback(i);
+      // BOOLEAN needs an integer intermediary before the planner can bind
+      // an assignment to the decimal storage used for HUGEINT.
+      return fields[i] && wideInteger(fields[i].type) ? cast(e, 'HUGEINT') : e;
+    };
     if (s.k === 'update') {
-      return { ...s, assignments: s.assignments.map(a => a.tuple || !isDefault(a.value) ? a :
-        { ...a, value: fallback(index((a.target as readonly Ident[]).at(-1)!)) }) };
+      return { ...s, assignments: s.assignments.map(a => a.tuple ? a :
+        { ...a, value: assignment(a.value, index((a.target as readonly Ident[]).at(-1)!)) }) };
     }
     if (s.defaultValues) {
       const q = this.engine.parseOne('VALUES (NULL)') as Of<'query'>;
-      const row = fields.map((_, i) => fallback(i));
+      const row = fields.map((_, i) => assignment(fallback(i), i));
       return { ...s, defaultValues: false, source: { ...q.query, body: { k: 'values', rows: [row], explicitRow: false } } };
     }
     if (s.source?.body.k !== 'values') return s;
     const body = s.source.body;
-    const rows = body.rows.map(row => row.map((e, i) =>
-      isDefault(e) ? fallback(s.columns[i] ? index(s.columns[i][0]) : i) : e));
+    const positions = s.columns.map(column => index(column[0]));
+    const rows = body.rows.map(row => row.map((e, i) => assignment(e, positions[i] ?? i)));
     return { ...s, source: { ...s.source, body: { ...body, rows } } };
+  }
+
+  private async insertSource(s: Of<'insert'>, byName?: boolean): Promise<Of<'insert'>> {
+    if (!s.source) return s;
+    const entry = this.visible.get(tableKey(s.table));
+    if (entry?.kind !== 'table') return s;
+    const fields = entry.table.schema.fields;
+    // A nested VALUES has its own width and row types. Plan the SELECT
+    // independently so only its final result receives the destination casts.
+    if (!byName && (s.source.body.k === 'values' ||
+        (!fields.some(f => wideInteger(f.type)) && !contains(s.source, 'values')))) return s;
+    let source = await this.plan({ k: 'query', query: s.source });
+    if (byName) s = new Names(this.ctx).bind({ ...s,
+      columns: source.schema.toArrow().names().map(n => [ident(n)]) }) as Of<'insert'>;
+    const targets = s.columns.length ? s.columns.map(([id]) => fields.find(f => f.name === nameOf(id))) : fields;
+    const columns = plans.columnsIn(source.schema).map((col, i) =>
+      source.schema.field(i).type.kind === 'Boolean' && targets[i] && wideInteger(targets[i].type)
+        ? col.cast(DataType.Int8).alias(col.name) : col);
+    if (columns.some(c => c.kind === 'alias')) source = new nodes.Projection(columns, source);
+    const input = '__source_' + randomUUID().replaceAll('-', '');
+    this.ctx.register(input, this.frame(source));
+    const query = this.engine.parseOne('SELECT * FROM ' + input) as Of<'query'>;
+    return { ...s, source: query.query };
   }
 
   private conflictWrite(s: Of<'insert'>) {
     const key = tableKey(s.table), [, name] = parts(key), entry = this.visible.get(key);
     if (entry?.kind !== 'table') throw new DuckDBError('CATALOG', 'Unknown target table ' + name);
-    // VALUES inherits target nullability. Check NOT NULL on the rows that survive
-    // DO NOTHING, while SELECTs in the source still see the original table.
+    // VALUES inherits target nullability. Check NOT NULL after duplicate rows
+    // are skipped and OR REPLACE has filled omitted columns from the original.
     const target = ident('__insert_' + randomUUID().replaceAll('-', ''));
     const schema = new Schema(entry.table.schema.fields.map(field => field.withNullable(true)));
     this.ctx.register(target.value, copyTable(entry.table, [[]], schema));
@@ -381,6 +432,20 @@ export class Executor implements AsyncDisposable {
     return { key, name, alias: alias.name, statement };
   }
 
+  private async returning(query: Of<'query'>, schema: Schema, alias: Ident) {
+    // Bind before evaluating the write, then supply exactly its affected rows.
+    const target = ident('__affected_' + randomUUID().replaceAll('-', ''));
+    const table = new MemTable(schema, [[]]);
+    this.ctx.register(target.value, table);
+    const frame = await this.read(transform(query, node => node.k === 'table' && node.args === null &&
+      Array.isArray(node.name) && node.name[0]?.value === '__affected'
+      ? { ...node, name: [target], alias: { name: alias, columns: [] } } : node));
+    if (nodes.hasSubqueries(frame.plan) || nodes.planSome(frame.plan, node =>
+      node.kind === 'aggregate' || node.kind === 'window' || node.kind === 'unnest'))
+      throw new DuckDBError('BINDER', 'RETURNING requires scalar expressions over the affected row');
+    return { table, frame };
+  }
+
   private async write(s: Of<'insert'> | Of<'update'> | Of<'delete'> | Of<'truncate'>, options: Prepared) {
     const { byName, returning, conflict } = options;
     if (s.k === 'truncate') {
@@ -392,24 +457,27 @@ export class Executor implements AsyncDisposable {
       return changed(rowCount(entry.table), this.env.options);
     }
     if (s.unsupported) return unsupported(s.unsupported);
+    const updated = s.k === 'update' && updatedColumns(s);
     if (s.k === 'insert' || s.k === 'update') s = this.defaults(s);
-    let statement = await this.resolve(s);
-    if (statement.k === 'insert' && byName && statement.source) {
-      const source = await this.ctx.state.plan({ k: 'query', query: statement.source });
-      statement = new Names(this.ctx).bind({ ...statement, columns: source.schema.toArrow().names().map(n => [ident(n)]) });
-    }
+    const resolved = await this.resolve(s);
+    const statement = resolved.k === 'insert' ? await this.insertSource(resolved, byName) : resolved;
     // Subqueries can become joins, which the ordinary table filter cannot represent.
-    const matched = statement.k === 'insert' && conflict && conflict !== 'replace'
+    const matched = statement.k === 'insert' && conflict
       ? this.conflictWrite(statement)
-      : (statement.k === 'update' || statement.k === 'delete') && (returning || hasSubquery(statement))
+      : (statement.k === 'update' || statement.k === 'delete') && (returning || contains(statement, 'fullQuery'))
         ? this.indexedWrite(statement) : undefined;
-    const plan = await this.engine.sql(matched?.statement ?? statement);
+    const plan = await this.engine.begin(await this.plan(matched?.statement ?? statement));
     if (plan.kind !== 'dml' || !(plan.target instanceof MemTable)) return unsupported('write target');
     const name = matched?.name ?? plan.table.table;
     const key = matched?.key ?? keyOf(plan.table.schema ?? 'main', name), entry = this.visible.get(key);
     if (entry?.kind !== 'table') throw new DuckDBError('CATALOG', 'Unknown target table');
+    // Reuse immutable key sets only if every indexed column keeps its value.
+    const base = entry.table;
+    const keepKeys = updated && base.constraints.every(c =>
+      c.columns.every(i => !updated.has(fold(base.schema.fields[i].name))));
     if (matched || returning || conflict) {
       const bound = bindConflict(entry.table, conflict);
+      const output = returning && await this.returning(returning, entry.table.schema, matched?.alias ?? ident(name));
       const batches = await this.frame(plan.input).collect();
       let result: Mutation;
       if (statement.k === 'insert') {
@@ -417,21 +485,29 @@ export class Executor implements AsyncDisposable {
         const specified = new Set(statement.columns.map(c => nameOf(c[0])));
         result = insert(entry.table, batches, bound, specified);
       } else result = modify(entry.table, batches, statement.k === 'delete');
-      await this.validate({ ...entry, table: result.table }, name);
       const count = result.affected.reduce((n, batch) => n + batch.numRows, 0);
-      if (count) this.set(key, { ...entry, table: result.table });
-      if (!returning) return changed(count, this.env.options);
-      this.ctx.register('__affected', new MemTable(result.table.schema, [result.affected]));
-      const query = transform(returning, node => node.k === 'table' && node.args === null &&
-        Array.isArray(node.name) && node.name[0]?.value === '__affected'
-        ? { ...node, alias: { name: matched?.alias ?? ident(name), columns: [] } } : node);
-      const rows = await this.collect(await this.read(query));
+      if (count) {
+        const kind = keepKeys ? 'nonKeyUpdate' : statement.k === 'insert' ? 'append' : undefined;
+        const delta: WriteDelta | undefined = result.appended
+          ? { kind: 'replace', base, batches: result.affected, appended: result.appended }
+          : kind && { kind, base, batches: result.affected };
+        await this.validate({ ...entry, table: result.table }, name, delta);
+        this.set(key, { ...entry, table: result.table });
+      }
+      if (!output) return changed(count, this.env.options);
+      output.table.partitions[0] = result.affected;
+      const rows = await this.collect(output.frame);
       return new QueryResult(rows.columns, rows.rows, count);
     }
     const batches = await this.frame(plan).collect();
     const total = batches.reduce((n, b) => n + Number(b.columns[0].get(0)), 0);
-    await this.validate({ ...entry, table: plan.target }, plan.table.table);
-    if (total || plan.op.k === 'overwrite') this.set(key, { ...entry, table: plan.target });
+    if (total || plan.op.k === 'overwrite') {
+      const kind = keepKeys ? 'nonKeyUpdate' : plan.op.k === 'append' ? 'append' : undefined;
+      const delta: WriteDelta | undefined = kind && { kind, base, batches: plan.target.partitions.flatMap((p, i) => keepKeys
+        ? p.filter((batch, j) => batch !== base.partitions[i][j]) : p.slice(base.partitions[i].length)) };
+      await this.validate({ ...entry, table: plan.target }, plan.table.table, delta);
+      this.set(key, { ...entry, table: plan.target });
+    }
     return changed(total, this.env.options);
   }
 

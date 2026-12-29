@@ -1,14 +1,17 @@
-import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
-import { Parser, type Statement } from 'datafusion-typescript/engine';
+import type { Statement } from 'datafusion-typescript/engine';
+import { asofJoins } from './asof.js';
+import { numericRows } from './numeric-promotion.js';
 import { setOrder } from './set-order.js';
 import type { Query } from './sql.js';
+import { expandStars } from './wildcard.js';
 import { expandColumns } from './columns.js';
+import { joinKeys } from './join-keys.js';
 import { DuckDBError } from './errors.js';
 import type { Names } from './names.js';
-import { cast, ident, nameOf, numberExpr, str, stringExpr, transform,
-  type Call, type Expr, type Ident, type Of, type Relation, type Select } from './sql.js';
+import { cast, fold, ident, integerAliases, nameOf, numberExpr, str, stringExpr, transform,
+  type Call, type Expr, type Relation, type Select } from './sql.js';
 
 const version: string = createRequire(import.meta.url)('../package.json').version;
 
@@ -39,6 +42,10 @@ export function label(expr: Expr): string | undefined {
       if (x && expr.type.k === 'plain') {
         const t = expr.type, args = t.args.length ? '(' + t.args.join(',') + ')' : '';
         return `CAST(${x} AS ${t.name === 'INT' ? 'INTEGER' : t.name}${args})`;
+      }
+      if (x && expr.type.k === 'custom' && expr.type.name.length === 1) {
+        const name = nameOf(expr.type.name[0]).toUpperCase();
+        if (name === 'UINTEGER' || integerAliases.has(name)) return `CAST(${x} AS ${name})`;
       }
       break;
     }
@@ -199,88 +206,46 @@ function adaptRelation(table: Relation): Select['from'][number]['relation'] {
   return { ...table, alias };
 }
 
-function substitute(expr: Expr, aliases: Map<string, Expr>): Expr {
+// Expanding a volatile alias would run the call again and could give a different
+// value for the displayed column, its filter and any dependent expressions.
+function checkAlias(name: string, value: unknown, sources: Names, projection: boolean): void {
+  if (!value || typeof value !== 'object') return;
+  const node = value as Expr;
+  if (node.k === 'function' && sources.volatile(node.name.at(-1)!))
+    throw new DuckDBError('BINDER', `Alias "${name}" has side effects. Compute it in a subquery first`);
+  if (projection && 'ctes' in value)
+    throw new DuckDBError('BINDER', `Alias "${name}" contains a subquery. Project it in a separate query first`);
+  for (const child of Object.values(value)) checkAlias(name, child, sources, projection);
+}
+
+function aliasReferences(expr: Expr, aliases: Map<string, Expr>, sources: Names, mode: 'project' | 'filter' | 'check'): Expr {
   if (!aliases.size) return expr;
   function replace(item: unknown): unknown {
-    if (Array.isArray(item)) return item.map(replace);
     if (!item || typeof item !== 'object') return item;
     const node = item as Expr;
-    if (node.k === 'ident') return aliases.get(nameOf(node.id)) ?? item;
+    if (node.k === 'ident') {
+      const name = nameOf(node.id), replacement = aliases.get(name);
+      if (replacement) checkAlias(name, replacement, sources, mode === 'project');
+      return replacement ?? item;
+    }
     if (node.k === 'lambda' || node.k === 'subquery' || node.k === 'exists' || 'ctes' in item) return item;
+    if (mode === 'check') {
+      for (const child of Object.values(item)) replace(child);
+      return item;
+    }
+    if (Array.isArray(item)) return item.map(replace);
     return Object.fromEntries(Object.entries(item).map(([k, v]) => [k, replace(v)]));
   }
   return replace(expr) as Expr;
 }
 
-type Factor = Select['from'][number]['relation'];
-
-// A real match may have an entirely null input row (e.g. coalesce(price_time, 0)).
-// Attach a single constant to the right input so only unmatched rows lose it.
-function markMatches(relation: Factor, marker: Ident): Factor {
-  const { query } = new Parser('VALUES (1)').statement() as Of<'query'>;
-  const flag: Factor = { k: 'derived', lateral: false, query, alias: { name: marker, columns: [marker] } };
-  return { k: 'nested', alias: null, table: { relation, joins: [
-    { kind: 'cross', relation: flag, constraint: { k: 'none' }, what: '', match: null },
-  ] } };
-}
-
-const reverseInequality: Record<string, string> = { '<': '>', '<=': '>=', '>': '<', '>=': '<=' };
-
-function asofJoins(query: Select, names: Names): Select {
-  const markers: Ident[] = [];
-  let where = query.where;
-  const from = query.from.map(group => ({ ...group, joins: group.joins.map((join, index) => {
-    if (join.kind !== 'asof' || join.match?.k !== 'ident' || join.constraint.k !== 'on') return join;
-    const mode = join.match.id.value;
-    if (mode !== '__asof_inner' && mode !== '__asof_left') return join;
-    const terms: Expr[] = [];
-    function split(e: Expr): void {
-      if (e.k === 'nested') return split(e.expr);
-      if (e.k === 'binary' && e.op === 'AND') { split(e.left); split(e.right); }
-      else terms.push(e);
-    }
-    split(join.constraint.expr);
-    const comparisons = terms.filter(e => e.k === 'binary' && Object.hasOwn(reverseInequality, e.op));
-    const comparison = comparisons[0];
-    if (comparisons.length !== 1 || comparison.k !== 'binary')
-      throw new DuckDBError('BINDER', 'ASOF JOIN expects one inequality');
-    const keys = terms.filter(e => e !== comparison);
-    // A star in a CTE can hide its output names until planning. Either input
-    // can identify the direction of the inequality.
-    const { left, op, right } = comparison;
-    const reversed = !names.references(right, join.relation) &&
-      (names.references(left, join.relation) || names.references(right, group.relation) ||
-       group.joins.slice(0, index).some(prior => names.references(right, prior.relation)));
-    const match = reversed ? { ...comparison, left: right, op: reverseInequality[op], right: left } : comparison;
-    let relation = join.relation;
-    if (mode === '__asof_inner') {
-      let expr = match.right;
-      if (expr.k !== 'ident' && expr.k !== 'compound') {
-        const marker = ident('__asof_' + randomUUID().replaceAll('-', ''));
-        markers.push(marker);
-        relation = markMatches(relation, marker);
-        expr = { k: 'ident', id: marker };
-      }
-      const matched: Expr = { k: 'is', what: 'NULL', negated: true, expr };
-      where = where ? { k: 'binary', op: 'AND', left: where, right: matched } : matched;
-    }
-    const constraint = keys.length ? { k: 'on' as const, expr: keys.reduce((left, right) =>
-      ({ k: 'binary', op: 'AND', left, right })) } : { k: 'none' as const };
-    return { ...join, relation, match, constraint };
-  }) }));
-  const items = query.items.map(item => item.k !== 'wildcard' || !markers.length ? item :
-    { ...item, options: { ...item.options, exclude: [...(item.options.exclude ?? []), ...markers] } });
-  return { ...query, items, from, where };
-}
-
 function projections(query: Select, sources: Names): Select {
   const sourceColumns = sources.sources(query);
-  query = expandColumns(query, sourceColumns);
-  if (query.from.some(group => group.joins.some(j => j.kind === 'asof'))) query = asofJoins(query, sources);
+  query = expandColumns(query, sourceColumns, sources);
   const aliases = new Map<string, Expr>(), names = new Set<string>();
   const items = query.items.map(item => {
     if (item.k !== 'expr') return item;
-    const expr = substitute(item.expr, aliases);
+    const expr = aliasReferences(item.expr, aliases, sources, 'project');
     const display = item.alias ? nameOf(item.alias) : label(item.expr);
     if (!display) return { ...item, expr };
     let name = display;
@@ -290,7 +255,48 @@ function projections(query: Select, sources: Names): Select {
     if (!item.alias && name === display && (expr.k === 'compound' || expr.k === 'ident')) return { ...item, expr };
     return { ...item, expr, alias: ident(name) };
   });
-  return { ...query, items, where: query.where && substitute(query.where, aliases) };
+  // The planner binds these clauses itself. Validate each reference before
+  // handing it the original expression and aggregate/window scope.
+  if (query.having) aliasReferences(query.having, aliases, sources, 'check');
+  if (query.qualify) aliasReferences(query.qualify, aliases, sources, 'check');
+  return { ...query, items, where: query.where && aliasReferences(query.where, aliases, sources, 'filter') };
+}
+
+// A literal used directly in arithmetic can adopt its partner's width.
+// Once projected as a column, its width is fixed for any outer query.
+function columnLiteral(expr: Expr) {
+  let value = unparenthesize(expr);
+  if (value.k === 'unary' && (value.op === '-' || value.op === '+')) value = unparenthesize(value.expr);
+  return value.k === 'value' && value.value.k === 'number' && /^\d+$/.test(value.value.text)
+    && Number(value.value.text) <= 2147483647 ? cast(expr, 'INTEGER') : expr;
+}
+
+// GROUP BY ALL groups on expressions that read an input field. A constant
+// or random() alone is projected once per result, even on an empty aggregate.
+function groupAll(query: Select, names: Names): Select['groupBy'] {
+  if (query.groupBy !== 'all') return query.groupBy;
+  const keys: Expr[] = [];
+  let hasIndependentValue = false;
+  for (const [i, item] of query.items.entries()) {
+    if (item.k !== 'expr') return 'all';
+    let column = false, aggregate = false, nested = false;
+    transform(item.expr, node => {
+      if (node.k === 'ident' || node.k === 'compound') column = true;
+      if (node.k === 'fullQuery' || node.k === 'lambda') nested = true;
+      if (node.k === 'function') {
+        const fn = node as unknown as Call;
+        if (fn.over) nested = true;
+        else if (names.aggregate(fn.name.at(-1)!)) aggregate = true;
+      }
+      return node;
+    });
+    // The planner resolves projections whose width or scope can change.
+    if (nested) return 'all';
+    if (aggregate) continue;
+    if (column) keys.push(numberExpr(i + 1));
+    else hasIndependentValue = true;
+  }
+  return hasIndependentValue ? keys : 'all';
 }
 
 function containsHugeInt(type: Extract<Expr, { k: 'cast' }>['type']): boolean {
@@ -305,16 +311,65 @@ function containsHugeInt(type: Extract<Expr, { k: 'cast' }>['type']): boolean {
 
 export function adapt(statement: Statement, names: Names): Statement {
   const named = transform(statement, node => {
-    if (node.k === 'fullQuery') return setOrder(node as unknown as Query);
+    if (node.k === 'fullQuery') {
+      const query = node as unknown as Query;
+      const { body, orderBy } = query;
+      if (body.k === 'select' && orderBy && !('all' in orderBy)) {
+        const expressions = orderBy.map(term => unparenthesize(term.expr)).filter(e => e.k !== 'ident');
+        if (expressions.length) {
+          // A bare ORDER BY alias sorts the projected value. A computed key
+          // can expand the expression again unless an input field takes priority.
+          const fields = new Set([...names.sources(body)].map(fold));
+          const aliases = new Map<string, Expr>();
+          for (const item of body.items) {
+            if (item.k === 'expr' && item.alias && !fields.has(fold(item.alias.value)))
+              aliases.set(nameOf(item.alias), item.expr);
+          }
+          for (const expr of expressions) aliasReferences(expr, aliases, names, 'check');
+        }
+      }
+      return setOrder(joinKeys(query, names, call));
+    }
     if (node.k !== 'select') return node;
     const query = node as unknown as Select;
     return projections(query, names);
   });
   let hasHugeInt = false;
+  // INSERT has a destination type for each column. Convert each row directly to it.
+  const directInsert = named.k === 'insert' && named.source?.body.k === 'values';
+  // Window frame offsets keep their numeric tokens for the window planner.
   const adapted = transform(named, node => {
-    if (node.k === 'plain' && node.name === 'HUGEINT') hasHugeInt = true;
-    if (node.k === 'custom' && Array.isArray(node.name) && node.name.length === 1 && nameOf(node.name[0]) === 'uinteger')
-      return { k: 'plain', name: 'INTEGER', args: [], unsigned: true, tz: 'none' };
+    if (node.k === 'value' && !node.boundDecimal) {
+      const { value } = node as unknown as Extract<Expr, { k: 'value' }>;
+      if (value.k === 'number' && /[eE]/.test(value.text))
+        return cast(stringExpr(value.text.replaceAll('_', '')), 'DOUBLE');
+    }
+    if (node.k === 'values' && Array.isArray(node.rows))
+      return { ...node, rows: (directInsert ? node.rows : numericRows(node.rows)).map((row: Expr[]) => row.map(columnLiteral)) };
+    if (node.k === 'select') {
+      const original = node as unknown as Select;
+      let select = expandStars(original, names);
+      if (select !== original && select.where) {
+        const columns = names.sources(select);
+        const aliases = new Map<string, Expr>();
+        for (const item of select.items) {
+          if (item.k === 'expr' && item.alias && !columns.has(nameOf(item.alias))) aliases.set(nameOf(item.alias), item.expr);
+        }
+        select = { ...select, where: aliasReferences(select.where, aliases, names, 'filter') };
+      }
+      if (select.from.some(group => group.joins.some(j => j.kind === 'asof'))) select = asofJoins(select, names);
+      return { ...select, groupBy: groupAll(select, names), items: select.items.map(item =>
+        item.k === 'expr' ? { ...item, expr: columnLiteral(item.expr) } : item) };
+    }
+    if ((node.k === 'plain' || node.k === 'custom') && Array.isArray(node.args) && !node.args.length) {
+      const raw = typeof node.name === 'string' ? node.name :
+        Array.isArray(node.name) && node.name.length === 1 ? nameOf(node.name[0]).toUpperCase() : '';
+      const name = integerAliases.get(raw) ?? raw;
+      if (name === 'HUGEINT') hasHugeInt = true;
+      if (name === 'UINTEGER' || name !== raw) return {
+        k: 'plain', name: name === 'UINTEGER' ? 'INTEGER' : name, args: [], unsigned: name === 'UINTEGER', tz: 'none',
+      };
+    }
     if (node.k === 'plain' && (node.name === 'DECIMAL' || node.name === 'NUMERIC') && Array.isArray(node.args) && !node.args.length)
       return { ...node, args: [18, 3] };
     if (node.k === 'typed') {
@@ -323,13 +378,14 @@ export function adapt(statement: Statement, names: Names): Statement {
     }
     if (node.k === 'cast') {
       const e = node as unknown as Extract<Expr, { k: 'cast' }>;
+      const tolerant = e.kind === 'TRY_CAST' || e.kind === 'SAFE_CAST';
+      const integerInput = (kind: string) => call('__duck_' + (tolerant ? 'try_' : '') + kind + '_input', [e.expr]);
       if (containsHugeInt(e.type)) {
-        const tolerant = e.kind === 'TRY_CAST' || e.kind === 'SAFE_CAST';
-        const expr = e.type.k === 'plain' ? call('__duck_integer_input', [e.expr]) : e.expr;
+        const expr = e.type.k === 'plain' ? integerInput('hugeint') : e.expr;
         return call(tolerant ? '__duck_try_hugeint' : '__duck_hugeint', [{ ...e, expr }]);
       }
       if (e.type.k === 'plain' && /^(U?(TINYINT|SMALLINT|INT|INTEGER|BIGINT)|INT[248])$/.test(e.type.name))
-        return { ...e, expr: call('__duck_integer_input', [e.expr]) };
+        return { ...e, expr: integerInput(e.type.unsigned || e.type.name.startsWith('U') ? 'unsigned' : 'integer') };
     }
     if (node.kind === 'unsupported' && (node.what === 'Semi' || node.what === 'Anti') && 'relation' in node)
       return { ...node, kind: node.what === 'Semi' ? 'leftSemi' : 'leftAnti' };
@@ -349,7 +405,7 @@ export function adapt(statement: Statement, names: Names): Statement {
         ? { k: 'dot', expr: stringExpr(nameOf(part.expr.id)) } : part) };
     }
     return node;
-  });
+  }, node => node.k === 'preceding' || node.k === 'following');
   // Preserve the target type until CAST and TRY_CAST have chosen their range check.
   return hasHugeInt ? transform(adapted, node => node.k === 'plain' && node.name === 'HUGEINT'
     ? { ...node, name: 'DECIMAL', args: [39, 0] } : node) : adapted;

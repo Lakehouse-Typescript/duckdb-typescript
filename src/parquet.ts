@@ -1,47 +1,9 @@
-import { existsSync } from 'node:fs';
-import { isAbsolute, relative } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DataType, Field, col, columnUdf, lit, type AnyFrame, type Expr, type SessionContext } from 'datafusion-typescript';
 import { Vector, castVector, isList, typeEquals } from 'datafusion-typescript/arrow';
-import { DFSchema, ListingTable, nodes } from 'datafusion-typescript/engine';
+import { DFSchema, nodes } from 'datafusion-typescript/engine';
 import { DuckDBError } from './errors.js';
+import { combineFiles, listInputs } from './file-list.js';
 import { fold } from './sql.js';
-
-interface Input { url: string; path: string }
-
-// DataFusion 0.1.0 escapes a literal hyphen outside a character class in Unicode regexes.
-// Express it as a one-character class, preserving ranges such as [0-9] and literal local paths.
-export function parquetLocation(path: string): string {
-  const first = path.search(/[?*[]/);
-  if (first < 0) return path;
-  const start = path.lastIndexOf('/', first) + 1;
-  const pattern = path.slice(start);
-  if (!pattern.includes('-')) return path;
-  if (!URL.canParse(path) && existsSync(path)) return pathToFileURL(path).href;
-  return path.slice(0, start) + pattern.replace(/\[!?\]?[^\]]*\]|-/g, token => token === '-' ? '[-]' : token);
-}
-
-async function files(ctx: SessionContext, path: string, signal: AbortSignal): Promise<Input[]> {
-  // Let the registered store resolve the glob before inferring each file's own schema.
-  const { plan } = await ctx.readParquet(parquetLocation(path), { schema: { _: DataType.Null } });
-  if (plan.kind !== 'tableScan' || !(plan.source instanceof ListingTable))
-    throw new DuckDBError('IO', 'Expected a Parquet file listing');
-  const inputs: Input[] = [];
-  for (const location of plan.source.urls) {
-    signal.throwIfAborted();
-    const suffix = location.isCollection && !location.glob ? '.parquet' : '';
-    for (const file of await location.files(ctx.state, suffix)) {
-      const encoded = file.path.split('/').map(encodeURIComponent).join('/').replaceAll('*', '%2A');
-      const url = location.origin + '/' + encoded;
-      let filename = location.origin === 'file://' ? fileURLToPath(url) : location.origin + '/' + file.path;
-      if (location.origin === 'file://' && !isAbsolute(path) && !URL.canParse(path))
-        filename = location.isCollection || location.glob ? relative(process.cwd(), filename) : path;
-      inputs.push({ url, path: filename });
-    }
-  }
-  if (!inputs.length) throw new DuckDBError('IO', 'No Parquet files found at ' + path);
-  return inputs;
-}
 
 function nested(type: DataType): boolean {
   return type.kind === 'Struct' || isList(type) || type.kind === 'Map';
@@ -120,13 +82,7 @@ function byNameColumn(field: Field, target: Field): Expr {
 
 export async function scanParquet(ctx: SessionContext, paths: string[], byName: boolean,
   filename: string | undefined, signal: AbortSignal): Promise<AnyFrame> {
-  // Repeated paths contribute rows once per occurrence, with one listing per distinct path.
-  const listings = new Map<string, Input[]>();
-  for (const path of new Set(paths)) {
-    signal.throwIfAborted();
-    listings.set(path, await files(ctx, path, signal));
-  }
-  const inputs = paths.flatMap(path => listings.get(path)!);
+  const inputs = await listInputs(ctx, paths, 'Parquet', signal);
   const columns = new Map<string, Field>();
   const scans: { input: AnyFrame; path: string; names: Map<string, Field> }[] = [];
   for (const { url, path } of inputs) {
@@ -164,13 +120,6 @@ export async function scanParquet(ctx: SessionContext, paths: string[], byName: 
     frames.push(input.select(expressions as [Expr, ...Expr[]]));
   }
 
-  // A balanced plan keeps the call stack shallow for long file lists. Each leaf remains a lazy scan.
-  function combine(start: number, end: number): AnyFrame {
-    if (end - start === 1) return frames[start];
-    const mid = Math.floor((start + end) / 2);
-    const left = combine(start, mid), right = combine(mid, end);
-    return byName ? left.unionByName(right) : left.union(right);
-  }
-  const result = combine(0, frames.length);
+  const result = combineFiles(frames, byName);
   return filename && byName ? result.select([...Array.from(columns.values(), f => f.name), filename]) : result;
 }

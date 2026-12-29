@@ -3,7 +3,7 @@ import { DataType, udf, type DataFrame, type SessionContext } from 'datafusion-t
 import { isDecimal } from 'datafusion-typescript/arrow';
 import { Parser, type Statement } from 'datafusion-typescript/engine';
 import { DuckDBError } from './errors.js';
-import { cast, fold, quote, str, stringExpr, tokens, transform, type Expr, type Token } from './sql.js';
+import { fold, quote, str, stringExpr, tokens, transform, type Expr, type Token } from './sql.js';
 
 interface PivotEntry { expr: Expr; alias?: string }
 interface PivotValue { value: string | null; alias?: string }
@@ -203,18 +203,6 @@ function labelIdentifier(name: string) {
   return /^[a-z_]\w*$/i.test(name) && !labelKeywords.has(fold(name)) ? name : quote(name);
 }
 
-function numericKind(expr: Expr) {
-  while (expr.k === 'nested' || (expr.k === 'unary' && (expr.op === '+' || expr.op === '-'))) expr = expr.expr;
-  if (expr.k === 'value' && expr.value.k === 'number' && expr.value.text.includes('.')) return 'DECIMAL';
-  if (expr.k !== 'cast' || expr.type.k !== 'plain') return;
-  switch (expr.type.name) {
-    case 'DOUBLE': case 'DOUBLE PRECISION': return 'DOUBLE';
-    case 'REAL': case 'FLOAT': return 'FLOAT';
-    case 'DECIMAL': case 'NUMERIC': return 'DECIMAL';
-    default: return undefined;
-  }
-}
-
 // The key's SQL type determines both its generated name and which IN values match.
 export function pivotSource(statement: Statement): Statement {
   return transform(statement, node => {
@@ -222,7 +210,6 @@ export function pivotSource(statement: Statement): Statement {
       const { value } = node as unknown as Extract<Expr, { k: 'value' }>;
       if (value.k !== 'number') return node;
       const text = value.text;
-      if (/[eE]/.test(text)) return cast(stringExpr(text), 'DOUBLE');
       // DuckDB keeps an integer digit for 0.5, unlike .5.
       if (/^0+\.\d+$/.test(text) && text.length <= 39) {
         const args = [text.length - 1, text.length - text.indexOf('.') - 1];
@@ -230,21 +217,7 @@ export function pivotSource(statement: Statement): Statement {
           type: { k: 'plain', name: 'DECIMAL', args, tz: 'none', unsigned: false } } satisfies Expr;
       }
     }
-    if (node.k !== 'values') return node;
-    // In a mixed numeric VALUES column, floating point takes precedence over decimal.
-    const rows = node.rows as Expr[][];
-    const widths = new Map<number, 'DOUBLE' | 'FLOAT'>();
-    for (const row of rows) {
-      for (const [i, expr] of row.entries()) {
-        const kind = numericKind(expr);
-        if (kind === 'DOUBLE' || (kind === 'FLOAT' && !widths.has(i))) widths.set(i, kind);
-      }
-    }
-    if (!widths.size) return node;
-    return { ...node, rows: rows.map(row => row.map((expr, i) => {
-      const width = widths.get(i);
-      return width && numericKind(expr) === 'DECIMAL' ? cast(expr, width) : expr;
-    })) };
+    return node;
   });
 }
 

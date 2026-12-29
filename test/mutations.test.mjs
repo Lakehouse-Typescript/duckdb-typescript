@@ -37,6 +37,21 @@ test('schemas, views, metadata and registered names preserve their original spel
   await db.exec('DROP VIEW currentreport; DROP SCHEMA reports CASCADE');
 });
 
+test('UPDATE rejects duplicate and qualified targets while allowing aliases in expressions', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE t(id INT, amount INT, "x.y" INT); INSERT INTO t VALUES (1, 2, 3)');
+  for (const [sql, code] of [
+    ['UPDATE t SET amount=5, amount=6', 'BINDER'],
+    ['UPDATE t AS p SET amount=5, "Amount"=6 WHERE p.id=1 RETURNING *', 'BINDER'],
+    ['UPDATE t SET t.amount=5', 'PARSER'],
+    ['UPDATE t AS p SET p.amount=5 RETURNING *', 'PARSER'],
+  ]) await assert.rejects(db.exec(sql), { code });
+  assert.deepEqual(await db.get('FROM t'), { id: 1, amount: 2, 'x.y': 3 });
+  const change = await db.prepare('UPDATE t AS p SET amount=p."x.y", "x.y"=p.amount+? WHERE p.id=? RETURNING p.*');
+  assert.deepEqual(await change.get([10, 1]), { id: 1, amount: 3, 'x.y': 12 });
+});
+
 test('RETURNING uses the actual affected rows and supports bound expressions', async t => {
   const db = await open();
   t.after(() => db.close());
@@ -66,6 +81,38 @@ test('a volatile update is evaluated once across multiple batches', async t => {
   const removed = await db.query('DELETE FROM t WHERE i%20=3 RETURNING i');
   assert.equal(removed.rowsChanged, 1000);
   assert.equal((await db.get('SELECT count(*) AS n FROM t')).n, 19000);
+});
+
+test('RETURNING binds scalar expressions before applying the write', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE t(id INT PRIMARY KEY, qty INT); INSERT INTO t VALUES (1,5)');
+  for (const sql of [
+    'INSERT INTO t VALUES (2,7) RETURNING count(*) + 1',
+    'UPDATE t SET qty=9 RETURNING sum(qty) OVER ()',
+    'DELETE FROM t RETURNING (SELECT 1)',
+    'INSERT INTO t VALUES (3,8) RETURNING unnest([1,2])',
+    'DELETE FROM t WHERE false RETURNING count(*)',
+    'INSERT INTO t VALUES (1,9) RETURNING max(qty)',
+  ]) await assert.rejects(db.query(sql), { code: 'BINDER' }, sql);
+  await assert.rejects(db.exec('DELETE FROM t RETURNING DISTINCT qty'), { code: 'PARSER' });
+  assert.deepEqual(await db.all('FROM t'), [{ id: 1, qty: 5 }]);
+  assert.deepEqual(await db.all('UPDATE t SET qty=8 RETURNING list_sum([1,qty]) AS n'), [{ n: 9 }]);
+});
+
+test('OR REPLACE checks required columns on the chosen rows', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE t(id INT PRIMARY KEY, qty INT NOT NULL); INSERT INTO t VALUES (1,5)');
+  for (const id of [1, 2]) {
+    const result = await db.query('INSERT OR REPLACE INTO t VALUES (?,8),(?,NULL) RETURNING *', [id, id]);
+    assert.equal(result.rowsChanged, 1);
+    assert.deepEqual(result.rows, [{ id, qty: 8 }]);
+  }
+  assert.deepEqual(await db.get('INSERT OR REPLACE INTO t (id) VALUES (2) RETURNING *'), { id: 2, qty: 8 });
+  await assert.rejects(db.exec('INSERT OR REPLACE INTO t VALUES (2,NULL),(2,9)'), { code: 'CONSTRAINT' });
+  await assert.rejects(db.exec('INSERT OR REPLACE INTO t (id) VALUES (1),(3)'), { code: 'CONSTRAINT' });
+  assert.deepEqual(await db.all('FROM t ORDER BY id'), [{ id: 1, qty: 8 }, { id: 2, qty: 8 }]);
 });
 
 test('OR REPLACE preserves omitted columns and OR IGNORE only inserts new keys', async t => {

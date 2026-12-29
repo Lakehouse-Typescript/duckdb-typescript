@@ -97,6 +97,135 @@ test('a failed constraint aborts only the transaction and closing rolls back', a
   assert.deepEqual(await db.all('FROM t'), []);
 });
 
+test('SQL errors abort the current transaction before publication, including prepared and streamed queries', async t => {
+  const db = await open(), reader = db.connect();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE t(id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1,1)');
+  const change = await db.prepare('UPDATE t SET v=? WHERE id=?');
+  for (const fail of [
+    () => db.exec("SELECT 'unclosed"),
+    () => db.prepare('SELECT 1+'),
+    () => db.exec('DROP TABLE missing'),
+    () => db.exec('UPDATE t SET missing=5'),
+    () => change.run([7]),
+    () => db.toArrow('SELECT missing FROM t'),
+    () => db.stream('SELECT missing FROM t').next(),
+  ]) {
+    await db.exec('BEGIN');
+    await change.run([10, 1]);
+    await assert.rejects(fail());
+    await assert.rejects(db.all('FROM t'), { code: 'TRANSACTION' });
+    assert.deepEqual(await reader.get('FROM t'), { id: 1, v: 1 });
+    await assert.rejects(db.exec('COMMIT'), { code: 'TRANSACTION' });
+    assert.equal(db.inTransaction, false);
+    assert.deepEqual(await db.get('FROM t'), { id: 1, v: 1 });
+  }
+  await db.transaction(() => change.run([2, 1]));
+  assert.deepEqual(await reader.get('FROM t'), { id: 1, v: 2 });
+});
+
+test('a caught bind failure still rolls back the callback and leaves its keys available for retry', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE ledger(id INT PRIMARY KEY)');
+  const insert = await db.prepare('INSERT INTO ledger VALUES (?)');
+  await assert.rejects(db.transaction(async tx => {
+    await insert.run([1]);
+    await assert.rejects(tx.exec('SELECT typo FROM ledger'), { code: 'BINDER' });
+  }), { code: 'TRANSACTION' });
+  await db.transaction(() => insert.run([1]));
+  assert.deepEqual(await db.all('FROM ledger'), [{ id: 1 }]);
+});
+
+test('a queued COMMIT cannot publish a callback that throws', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE entries(id INT PRIMARY KEY)');
+  let pending;
+  await assert.rejects(db.transaction(async tx => {
+    await tx.exec('INSERT INTO entries VALUES (1)');
+    pending = Promise.allSettled([tx.prepare('SELECT 1'), tx.exec('COMMIT')]);
+    throw new Error('cancel');
+  }), /cancel/);
+  assert.equal((await pending)[1].reason.code, 'TRANSACTION');
+  assert.deepEqual(await db.all('FROM entries'), []);
+});
+
+test('writes started after a callback returns stay outside the autocommit queue', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE entries(id INT PRIMARY KEY)');
+  let late;
+  await db.transaction(async tx => {
+    await tx.exec('INSERT INTO entries VALUES (1)');
+    late = tx.prepare('SELECT 1').then(() => Promise.allSettled([
+      tx.exec('INSERT INTO entries VALUES (2)'), tx.exec('INSERT INTO entries VALUES (3)'),
+    ]));
+  });
+  assert.deepEqual((await late).map(x => x.reason?.code), ['CLOSED', 'CLOSED']);
+  assert.deepEqual(await db.all('FROM entries'), [{ id: 1 }]);
+});
+
+test('a late scan error belongs to the transaction that opened its snapshot', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE entries(id INT); BEGIN');
+  const batches = db.batches(`SELECT (CASE WHEN i>30000 THEN 130 ELSE 1 END)::TINYINT AS n
+    FROM range(50000) t(i)`);
+  assert.equal((await batches.next()).done, false);
+  await db.exec('ROLLBACK; BEGIN; INSERT INTO entries VALUES (1)');
+  await assert.rejects(async () => {
+    for await (const batch of batches) assert.ok(batch.numRows);
+  }, { code: 'EXECUTION' });
+  await db.exec('COMMIT');
+  assert.deepEqual(await db.all('FROM entries'), [{ id: 1 }]);
+});
+
+test('interrupting a buffered row rolls back the transaction that opened the stream', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE entries(id INT)');
+  for (const mode of ['signal', 'interrupt']) {
+    const cancel = async tx => {
+      const stop = new AbortController();
+      const rows = tx.stream('FROM range(10)', [], { signal: stop.signal });
+      assert.equal((await rows.next()).value.range, 0);
+      if (mode === 'signal') stop.abort();
+      else tx.interrupt();
+      await assert.rejects(rows.next(), { code: 'INTERRUPTED' });
+    };
+    // The queued BEGIN has to run before the scan captures its transaction.
+    await Promise.all([db.exec('BEGIN; INSERT INTO entries VALUES (1)'), cancel(db)]);
+    await assert.rejects(db.exec('COMMIT'), { code: 'TRANSACTION' });
+    await assert.rejects(db.transaction(async tx => {
+      await tx.exec('INSERT INTO entries VALUES (2)');
+      await cancel(tx);
+    }), { code: 'TRANSACTION' });
+    assert.deepEqual(await db.all('FROM entries'), []);
+  }
+});
+
+test('a stale stream interruption and a normal early return leave the next transaction usable', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE entries(id INT)');
+  for (const explicit of [false, true]) {
+    if (explicit) await db.exec('BEGIN');
+    const rows = db.stream('FROM range(10)');
+    assert.equal((await rows.next()).value.range, 0);
+    if (explicit) await db.exec('ROLLBACK');
+    await db.exec('BEGIN; INSERT INTO entries VALUES (1)');
+    db.interrupt();
+    await assert.rejects(rows.next(), { code: 'INTERRUPTED' });
+    for await (const row of db.stream('FROM range(10)')) {
+      assert.equal(row.range, 0);
+      break;
+    }
+    await db.exec('COMMIT');
+  }
+  assert.deepEqual(await db.all('FROM entries'), [{ id: 1 }, { id: 1 }]);
+});
+
 test('concurrent commits merge independent tables and detect write conflicts', async t => {
   const db = await open();
   t.after(() => db.close());

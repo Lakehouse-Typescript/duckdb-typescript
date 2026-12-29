@@ -102,3 +102,66 @@ test('a repeated key across input batches keeps the first value and preserves ot
   assert.deepEqual(await db.get("SELECT count(*) AS n, max(qty) AS qty FROM orders WHERE tenant='c'"),
     { n: 9000, qty: 9000 });
 });
+
+test('a duplicate in the input is resolved before conflicts with stored rows', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec("CREATE TABLE t(id INT PRIMARY KEY, ref VARCHAR UNIQUE); INSERT INTO t VALUES (1,'a')");
+  assert.deepEqual(await db.all("INSERT OR IGNORE INTO t VALUES (2,'a'),(2,'b') RETURNING *"), []);
+  assert.deepEqual(await db.all("INSERT OR IGNORE INTO t VALUES (2,'b'),(2,'a') RETURNING *"),
+    [{ id: 2, ref: 'b' }]);
+});
+
+test('successive appends, key changes and truncation see the current keys', async t => {
+  const db = await orders(t);
+  for (let id = 2; id <= 20; id++)
+    assert.equal(await db.append('orders', [{ tenant: 'a', id, sku: 'item' + id, qty: id }]), 1);
+  for (const id of [1, 2, 9, 19, 20]) {
+    assert.equal((await db.query("INSERT OR IGNORE INTO orders VALUES ('a',?,NULL,1)", [id])).rowsChanged, 0);
+    await assert.rejects(db.exec("INSERT INTO orders VALUES ('a',?,NULL,1)", [id]), { code: 'CONSTRAINT' });
+  }
+  await db.exec("UPDATE orders SET id=21, sku='new' WHERE id=2; DELETE FROM orders WHERE id=9");
+  const replay = "INSERT OR IGNORE INTO orders VALUES ('a',2,'item2',1), ('a',9,'item9',1), ('a',21,'new',1)";
+  assert.equal((await db.query(replay)).rowsChanged, 2);
+  assert.equal((await db.query(replay)).rowsChanged, 0);
+  await db.exec('TRUNCATE orders');
+  assert.equal((await db.query(replay)).rowsChanged, 3);
+  assert.equal((await db.get('SELECT count(*) AS n FROM orders')).n, 3);
+});
+
+test('prepared updates preserve key snapshots and enforce checks on changed rows', async t => {
+  const db = await orders(t);
+  const insert = await db.prepare("INSERT OR IGNORE INTO orders VALUES ('a', ?, ?, 5)");
+  for (const suffix of ['', ' RETURNING *']) {
+    const update = await db.prepare('UPDATE orders AS o SET qty=o.qty+? WHERE o.tenant=? AND o.id=?' + suffix);
+    await db.exec('BEGIN');
+    assert.equal((await update.run([4, 'a', 1])).rowsChanged, 1);
+    assert.equal((await insert.run([1, 'milk'])).rowsChanged, 0);
+    assert.equal((await insert.run([2, 'tea'])).rowsChanged, 0);
+    assert.equal((await insert.run([2, 'milk'])).rowsChanged, 1);
+    await assert.rejects(update.run([-5, 'a', 2]), { code: 'CONSTRAINT' });
+    await db.exec('ROLLBACK');
+    assert.deepEqual(await db.get("SELECT qty FROM orders WHERE tenant='a'"), { qty: 10 });
+    assert.equal((await insert.run([2, 'milk'])).rowsChanged, 1);
+    await assert.rejects(db.exec("UPDATE orders SET id=1 WHERE id=2" + suffix), { code: 'CONSTRAINT' });
+    await assert.rejects(db.exec("UPDATE orders SET \"Sku\"='tea' WHERE id=2" + suffix), { code: 'CONSTRAINT' });
+    await db.exec("UPDATE orders SET id=3, sku=NULL WHERE id=2" + suffix);
+    assert.equal((await insert.run([2, 'milk'])).rowsChanged, 1);
+    assert.equal((await insert.run([3, null])).rowsChanged, 0);
+    await db.exec('DELETE FROM orders WHERE id>1');
+  }
+});
+
+test('failed statements and concurrent snapshots keep their own unique keys', async t => {
+  const db = await orders(t), other = db.connect();
+  t.after(() => other.close());
+  const replay = "INSERT OR IGNORE INTO orders VALUES ('a',2,'milk',6)";
+  await assert.rejects(db.exec("INSERT INTO orders VALUES ('a',2,'milk',6), ('a',3,'jam',-1)"),
+    { code: 'CONSTRAINT' });
+  await db.exec('BEGIN');
+  assert.equal((await db.query(replay)).rowsChanged, 1);
+  assert.equal((await other.query(replay)).rowsChanged, 1);
+  await db.exec("INSERT INTO orders VALUES ('a',3,'jam',7); ROLLBACK");
+  assert.equal((await db.query(replay)).rowsChanged, 0);
+  assert.equal((await db.query("INSERT OR IGNORE INTO orders VALUES ('a',3,'jam',7)")).rowsChanged, 1);
+});

@@ -2,13 +2,26 @@ import { randomUUID } from 'node:crypto';
 import { DataType, Field, RecordBatch, Schema, Vector } from 'datafusion-typescript';
 import { concatBatches } from 'datafusion-typescript/arrow';
 import { MemTable } from 'datafusion-typescript/engine';
-import { copyTable, keysFor } from './catalog.js';
+import { copyTable, keyIndex, keysFor, type UniqueValue } from './catalog.js';
 import { DuckDBError } from './errors.js';
-import { fold, tokens } from './sql.js';
+import { fold, tokens, type Ident, type Of } from './sql.js';
 
 export type Conflict = 'ignore' | 'replace' | { target: string[] };
 interface BoundConflict { replace: boolean; constraints: MemTable['constraints'] }
-export interface Mutation { table: MemTable; affected: RecordBatch[] }
+export interface Mutation { table: MemTable; affected: RecordBatch[]; appended?: RecordBatch[] }
+
+export function updatedColumns(statement: Of<'update'>): Set<string> {
+  const columns = new Set<string>();
+  for (const assignment of statement.assignments) {
+    if (assignment.tuple) throw new DuckDBError('UNSUPPORTED', 'Tuple assignments are unsupported');
+    const target = assignment.target as readonly Ident[];
+    if (target.length !== 1) throw new DuckDBError('PARSER', 'Expected an unqualified column in UPDATE SET');
+    const name = fold(target[0].value);
+    if (columns.has(name)) throw new DuckDBError('BINDER', 'Multiple assignments to column ' + target[0].value);
+    columns.add(name);
+  }
+  return columns;
+}
 
 // DuckDB v2.0.1, duckdb_keywords() with keyword_category = 'reserved'.
 const reserved = new Set(`all analyse analyze and any array as asc asymmetric both case cast check collate column
@@ -67,6 +80,7 @@ export function indexed(table: MemTable): MemTable {
 }
 
 export function modify(table: MemTable, changed: RecordBatch[], remove: boolean): Mutation {
+  if (!changed.some(batch => batch.numRows)) return { table, affected: [] };
   const before = combined(table), fields = table.schema.fields.length;
   const affected: RecordBatch[] = [], positions = Int32Array.from({ length: before.numRows }, (_, i) => i);
   let next = before.numRows;
@@ -79,45 +93,103 @@ export function modify(table: MemTable, changed: RecordBatch[], remove: boolean)
   return { table: copyTable(table, [[result]]), affected };
 }
 
+function skipConflicts(table: MemTable, input: RecordBatch[], constraints: MemTable['constraints']) {
+  const keys = constraints.map(c => ({ stored: keyIndex(table, c), seen: new Set<UniqueValue>() }));
+  const added: RecordBatch[] = [];
+  for (const batch of input) {
+    const read = constraints.map(c => keysFor(batch, c.columns));
+    const accepted: number[] = [];
+    rows: for (let i = 0; i < batch.numRows; i++) {
+      // Resolve duplicates within the input before checking stored keys. A row
+      // skipped by one constraint can still be the first occurrence of another.
+      let exists = false;
+      for (let j = 0; j < keys.length; j++) {
+        const value = read[j](i);
+        if (value === null) continue;
+        const { seen, stored } = keys[j];
+        if (seen.has(value)) continue rows;
+        seen.add(value);
+        exists ||= stored.has(value);
+      }
+      if (!exists) accepted.push(i);
+    }
+    if (accepted.length) added.push(accepted.length === batch.numRows ? batch : batch.take(Int32Array.from(accepted)));
+  }
+  return added;
+}
+
 export function insert(table: MemTable, input: RecordBatch[], conflict?: BoundConflict, specified?: Set<string>): Mutation {
-  if (!conflict) {
-    const batches = input.map(b => b.withSchema(table.schema));
+  if (!conflict?.replace) {
+    const kept = conflict ? skipConflicts(table, input, conflict.constraints) : input;
+    if (!kept.length) return { table, affected: [] };
+    const batches = kept.map(b => b.withSchema(table.schema));
     return { table: copyTable(table, [[...table.partitions.flat(), ...batches]]), affected: batches };
   }
 
-  const before = combined(table);
-  const indexes = conflict.constraints.map(c => {
-    const index = new Map<string, number>(), key = keysFor(before, c.columns);
-    for (let i = 0; i < before.numRows; i++) {
-      const value = key(i);
-      if (value !== null) index.set(value, i);
-    }
-    return index;
-  });
-  const added: RecordBatch[] = [], retained = conflict.replace ? new Uint8Array(before.numRows).fill(1) : undefined;
+  return replace(table, input, conflict.constraints[0], specified);
+}
+
+interface Edits { rows: number[]; incoming: number[] }
+
+function replace(table: MemTable, input: RecordBatch[], key: MemTable['constraints'][number],
+  specified?: Set<string>): Mutation {
+  const index = keyIndex(table, key), seen = new Set<UniqueValue>();
+  const batches = table.partitions.flat();
+  const ends: number[] = [];
+  let total = 0;
+  for (const batch of batches) ends.push(total += batch.numRows);
+  const edits = new Map<number, Edits>(), fresh: number[] = [];
+  const accepted: RecordBatch[] = [];
+  let count = 0;
   for (const batch of input) {
-    const keys = conflict.constraints.map(c => keysFor(batch, c.columns));
-    const accepted: number[] = [], original: number[] = [];
-    for (let i = 0; i < batch.numRows; i++) {
-      const values = keys.map(key => key(i));
-      const row = values.map((v, j) => v === null ? undefined : indexes[j].get(v)).find(r => r !== undefined);
-      if (row !== undefined && (!conflict.replace || row < 0)) continue;
-      if (row !== undefined && retained) retained[row] = 0;
-      values.forEach((v, j) => { if (v !== null) indexes[j].set(v, -1); });
-      accepted.push(i);
-      original.push(row ?? -1);
+    const read = keysFor(batch, key.columns), keep: number[] = [];
+    for (let row = 0; row < batch.numRows; row++) {
+      const value = read(row);
+      if (value !== null) {
+        if (seen.has(value)) continue;
+        seen.add(value);
+      }
+      const position = value === null ? undefined : index.position(value);
+      if (position === undefined) fresh.push(count);
+      else {
+        let lo = 0, hi = ends.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (position < ends[mid]) hi = mid;
+          else lo = mid + 1;
+        }
+        let group = edits.get(lo);
+        if (!group) edits.set(lo, group = { rows: [], incoming: [] });
+        group.rows.push(position - (ends[lo - 1] ?? 0));
+        group.incoming.push(count);
+      }
+      keep.push(row);
+      count++;
     }
-    if (!accepted.length) continue;
-    const incoming = batch.take(Int32Array.from(accepted)).withSchema(table.schema);
-    if (specified?.size && original.some(i => i >= 0)) {
-      const all = concatBatches(table.schema, [before, incoming]);
-      const indices = Int32Array.from(original, (id, i) => id < 0 ? before.numRows + i : id);
-      added.push(new RecordBatch(table.schema, incoming.columns.map((column, i) =>
-        specified.has(table.schema.fields[i].name) ? column : all.columns[i].take(indices))));
-    } else added.push(incoming);
+    if (keep.length) accepted.push((keep.length === batch.numRows ? batch : batch.take(Int32Array.from(keep))).withSchema(table.schema));
   }
-  const remaining = retained
-    ? [before.take(Int32Array.from({ length: before.numRows }, (_, i) => i).filter(i => retained[i] === 1))]
-    : table.partitions.flat();
-  return { table: copyTable(table, [[...remaining, ...added]]), affected: added };
+  if (!count) return { table, affected: [] };
+  if (!edits.size) return { table: copyTable(table, [[...batches, ...accepted]]), affected: accepted, appended: accepted };
+
+  let incoming = accepted.length === 1 ? accepted[0] : concatBatches(table.schema, accepted);
+  if (specified?.size && specified.size < table.schema.fields.length) {
+    // Omitted fields inherit the matched row. New rows retain their defaults.
+    const source = [incoming], picks = Int32Array.from({ length: count }, (_, i) => i);
+    let next = count;
+    for (const [i, group] of edits) {
+      source.push(batches[i].take(Int32Array.from(group.rows)));
+      for (const row of group.incoming) picks[row] = next++;
+    }
+    const values = concatBatches(table.schema, source);
+    incoming = new RecordBatch(table.schema, incoming.columns.map((column, i) =>
+      specified.has(table.schema.fields[i].name) ? column : values.columns[i].take(picks)));
+  }
+  for (const [i, group] of edits) {
+    const before = batches[i], changes = incoming.take(Int32Array.from(group.incoming));
+    const picks = Int32Array.from({ length: before.numRows }, (_, j) => j);
+    for (let j = 0; j < group.rows.length; j++) picks[group.rows[j]] = before.numRows + j;
+    batches[i] = concatBatches(table.schema, [before, changes]).take(picks);
+  }
+  const appended = fresh.length ? [incoming.take(Int32Array.from(fresh))] : [];
+  return { table: copyTable(table, [[...batches, ...appended]]), affected: [incoming], appended };
 }

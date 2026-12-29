@@ -1,5 +1,6 @@
 import type { Statement } from 'datafusion-typescript/engine';
 import type { SessionContext } from 'datafusion-typescript';
+import { selectedFields } from './wildcard.js';
 import { keyOf, parts, type Entries } from './catalog.js';
 import { fold, ident, nameOf, transform, type Expr, type Ident, type Query, type Select } from './sql.js';
 
@@ -58,6 +59,14 @@ export class Names {
   private ctes = new Map<string, string[]>();
   constructor(ctx: SessionContext) { this.ctx = ctx; }
 
+  volatile(name: Ident) {
+    return this.ctx.state.functions.scalar.get(fold(name.value))?.signature.volatility === 'volatile';
+  }
+
+  aggregate(name: Ident) {
+    return this.ctx.state.functions.aggregate.get(fold(name.value)) !== undefined;
+  }
+
   private fields(name: Name): string[] {
     const table = nameOf(name.at(-1)!);
     if (name.length === 1 && this.ctes.has(table)) return this.ctes.get(table)!;
@@ -76,21 +85,24 @@ export class Names {
         else if (item.expr.k === 'compound') names.add(nameOf(item.expr.parts.at(-1)!));
         continue;
       }
-      const { exclude, except, ilike, rename } = item.options;
-      if (ilike !== null) continue;
-      const omitted = new Set((exclude ?? except ?? []).map(nameOf));
-      const renamed = new Map(rename?.map(({ from, to }) => [nameOf(from), nameOf(to)]));
       for (const group of body.from) {
-        for (const source of [group.relation, ...group.joins.map(j => j.relation)]) {
+        const visible = group.joins.filter(j => !['semi', 'anti', 'leftSemi', 'leftAnti'].includes(j.kind)
+          && !(j.kind === 'unsupported' && (j.what === 'Semi' || j.what === 'Anti')));
+        for (const source of [group.relation, ...visible.map(j => j.relation)]) {
           const alias = qualifierOf(source);
           if (item.k === 'qualifiedWildcard' && (!alias || nameOf(alias) !== nameOf(item.name.at(-1)!))) continue;
-          for (const field of this.relation(source)) if (!omitted.has(field)) names.add(renamed.get(field) ?? field);
+          const fields = this.relation(source);
+          if (!('selection' in item.options) && !item.options.exclude && !item.options.except) {
+            for (const field of fields) names.add(field);
+          } else {
+            for (const field of selectedFields(item.options, alias && nameOf(alias), fields)) names.add(field.alias);
+          }
         }
       }
     }
     return [...names];
   }
-  private relation(source: Factor): string[] {
+  relation(source: Factor): string[] {
     if ('alias' in source && source.alias?.columns.length) return source.alias.columns.map(nameOf);
     if (source.k === 'derived') return this.projected(source.query);
     if (source.k !== 'table') return [];

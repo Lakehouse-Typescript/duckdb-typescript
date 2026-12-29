@@ -1,9 +1,10 @@
 import { DataType as D, columnUdf, udf, type SessionContext } from 'datafusion-typescript';
-import { IntervalValue, Scalar, Vector, isDecimal, isFloat, isInteger, type Datum, type Raw } from 'datafusion-typescript/arrow';
+import { IntervalValue, Scalar, Vector, isDecimal, isFloat, isInteger, isString, type Datum, type Raw } from 'datafusion-typescript/arrow';
 import { signature } from 'datafusion-typescript/engine';
 import { DuckDBError } from './errors.js';
 import { sqlType } from './result.js';
 import { checkedCast, wideInteger } from './hugeint.js';
+import { integerText, type IntegerKind } from './integer-text.js';
 
 // Floor each instant independently. Integer division alone rounds pre-epoch values toward zero.
 function period(ns: bigint, width: bigint) {
@@ -240,10 +241,32 @@ function epoch(input: Datum): Datum {
 }
 
 // DECIMAL casts round half away from zero. Floating point casts break ties to even.
-function integerInput(input: Datum): Datum {
+function integerInput(input: Datum, kind: IntegerKind, tolerant: boolean): Datum {
   const type = input.type;
+  if (isString(type)) {
+    // Plain integer columns already have the text expected by the Arrow cast.
+    const plain = kind === 'unsigned' ? /^\+?\d{1,39}$/ : /^[+-]?\d{1,39}$/;
+    if (input instanceof Vector && !input.dict && Array.isArray(input.data) &&
+        (input.data as string[]).every((v, i) => input.validity?.[i] === 0 || plain.test(v))) return input;
+    return mapValues(input, type, raw => {
+      const value = integerText(String(raw), kind);
+      if (value !== undefined) return value;
+      if (tolerant) return null;
+      throw new DuckDBError('EXECUTION', 'Cannot convert ' + JSON.stringify(raw) + ' to ' + kind.toUpperCase());
+    });
+  }
   if (type.kind === 'Boolean') return mapValues(input, D.Int8, Number);
   if (isDecimal(type) && type.scale > 0) {
+    // Through 15 digits both the unscaled value and its rounding adjustment
+    // fit exactly in a number. Keep wider values on the bigint path.
+    if (type.precision <= 15 && type.scale <= 15 && input instanceof Vector && input.data instanceof Float64Array) {
+      const unit = 10 ** type.scale, half = unit / 2, data = new Float64Array(input.length);
+      for (let i = 0; i < data.length; i++) {
+        const n = input.data[i];
+        data[i] = Math.trunc((n + (n < 0 ? -half : half)) / unit) * unit;
+      }
+      return new Vector(type, data.length, data, input.validity);
+    }
     const unit = 10n ** BigInt(type.scale);
     return mapValues(input, type, v => {
       const n = BigInt(v as bigint | number);
@@ -277,16 +300,57 @@ export function installFunctions(ctx: SessionContext) {
     },
   });
   const registry = ctx.state.functions.scalar, unary = signature.signature(signature.sig.any(1));
+  // Numeric and text keys can compare equal. Merging them into one FULL
+  // JOIN column requires a common type that preserves the original values.
+  const coalesce = registry.get('coalesce')!;
+  registry.add({
+    ...coalesce, name: '__duck_join_key',
+    simplify(args, info) {
+      // Keep two plain columns together so a whole batch can be reused.
+      return args.length === 2 && args.every(a => a.kind === 'column')
+        ? null : coalesce.simplify?.(args, info) ?? null;
+    },
+    invoke(args, ctx) {
+      const [left, right] = args;
+      if (args.length === 2 && left instanceof Vector && right instanceof Vector) {
+        if (left.nullCount === 0) return left.withType(ctx.returnType);
+        if (left.nullCount === left.length) return right.withType(ctx.returnType);
+        // Mixed numeric batches can fill the gaps in one pass. Both inputs
+        // already share a logical type and the same lossless physical storage.
+        if (left.validity && !left.codes && !right.codes &&
+          left.data instanceof Float64Array && right.data instanceof Float64Array) {
+          if (right.nullCount === right.length) return left.withType(ctx.returnType);
+          const data = left.data.slice();
+          const valid = right.validity ? new Uint8Array(left.validity) : null;
+          for (let i = 0; i < left.length; i++) {
+            if (left.validity[i]) continue;
+            data[i] = right.data[i];
+            if (valid) valid[i] = right.validity![i];
+          }
+          return new Vector(ctx.returnType, left.length, data, valid);
+        }
+      }
+      return coalesce.invoke(args, ctx);
+    },
+    coerceTypes(types) {
+      if (types.some(isString) && types.some(type => isInteger(type) || isDecimal(type) || isFloat(type)))
+        throw new DuckDBError('BINDER', 'Cast numeric and text join keys to a common type');
+      return coalesce.coerceTypes!(types);
+    },
+  });
   registry.add({ name: 'epoch', signature: signature.signature(sig.oneOf(
     sig.coercible(signature.exactly(native.Date)), sig.coercible(signature.exactly('Timestamp')),
     sig.coercible(signature.exactly('Time')), sig.coercible(signature.exactly('Interval')))),
     returnType: () => D.Float64, invoke: ([arg]) => epoch(arg) });
   registry.add({ name: 'typeof', signature: unary, returnType: () => D.Utf8,
     invoke: ([arg]) => Scalar.utf8(arg.type.kind === 'Null' ? '"NULL"' : sqlType(arg.type)) });
-  registry.add({ name: '__duck_integer_input', signature: unary,
-    returnType: args => args.types[0].kind === 'Boolean' ? D.Int8 : args.types[0],
-    invoke: ([arg]) => integerInput(arg) });
   for (const tolerant of [false, true]) {
+    for (const kind of ['integer', 'unsigned', 'hugeint'] as const) {
+      registry.add({ name: '__duck_' + (tolerant ? 'try_' : '') + kind + '_input', signature: unary,
+        keepCall: ([arg]) => !tolerant && typeof arg.value === 'string' && integerText(arg.value, kind) === undefined,
+        returnType: args => args.types[0].kind === 'Boolean' ? D.Int8 : args.types[0],
+        invoke: ([arg]) => integerInput(arg, kind, tolerant) });
+    }
     registry.add({ name: tolerant ? '__duck_try_hugeint' : '__duck_hugeint', signature: unary,
       returnType: args => args.types[0], invoke: ([arg]) => checkedCast(arg, tolerant) });
   }

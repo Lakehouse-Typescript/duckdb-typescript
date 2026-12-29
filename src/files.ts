@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { rename, rm } from 'node:fs/promises';
-import { basename, dirname, extname, join, resolve } from 'node:path';
+import { realpath, rename, rm } from 'node:fs/promises';
+import { basename, dirname, extname, join } from 'node:path';
 import type { AnyFrame, FileCompression, Parameters, ParquetWriteOptions, SessionContext } from 'datafusion-typescript';
 import type { Statement } from 'datafusion-typescript/engine';
 import { scanJson } from './json.js';
-import { parquetLocation, scanParquet } from './parquet.js';
+import { scanCsv } from './csv.js';
+import { fileLocation } from './file-list.js';
+import { scanParquet } from './parquet.js';
 import { lakeTable } from './lakehouse.js';
 import { DuckDBError } from './errors.js';
 import { ident, nameOf, str, tokens, transform, type Expr, type Relation } from './sql.js';
@@ -40,6 +42,13 @@ function bool(opts: Options, name: string, fallback: boolean) {
   if (v === 'false' || v === '0') return false;
   throw new DuckDBError('BINDER', `${name} expects a boolean`);
 }
+function sampleSize(opts: Options, format: string) {
+  const sample = option(opts, 'sample_size') ?? '20480';
+  const rows = sample === '-1' ? Number.MAX_SAFE_INTEGER : Number(sample);
+  if (!Number.isSafeInteger(rows) || rows <= 0)
+    throw new DuckDBError('BINDER', format + ' sample_size expects a positive integer or -1 for the entire input');
+  return rows;
+}
 function checkOptions(opts: Options) {
   if (opts.size) throw new DuckDBError('UNSUPPORTED', 'Unsupported file options ' + [...opts.keys()].join(', '));
 }
@@ -59,7 +68,11 @@ async function read(ctx: SessionContext, paths: string[], type: string, opts: Op
   const compression = option(opts, 'compression')?.toLowerCase() as FileCompression | undefined;
   if (type === 'csv') {
     const nullText = option(opts, 'nullstr', 'null');
+    const byName = bool(opts, 'union_by_name', false);
+    const filename = option(opts, 'filename') || undefined;
+    const allText = bool(opts, 'all_varchar', false), sample = sampleSize(opts, 'CSV');
     const csv = {
+      inferRows: allText ? 0 : sample,
       header: bool(opts, 'header', true), delimiter: option(opts, 'delim', 'delimiter', 'sep') ??
         (/\.tsv(\.\w+)?$/i.test(path) ? '\t' : ','),
       quote: option(opts, 'quote'), escape: option(opts, 'escape'), comment: option(opts, 'comment'),
@@ -67,17 +80,14 @@ async function read(ctx: SessionContext, paths: string[], type: string, opts: Op
       newlinesInValues: true, truncatedRows: bool(opts, 'null_padding', false), compression,
     };
     checkOptions(opts);
-    return ctx.readCsv(paths, csv);
+    return scanCsv(ctx, paths, csv, byName, filename, signal);
   }
   if (type === 'json' || type === 'ndjson') {
     const layout = option(opts, 'format')?.toLowerCase();
-    const sample = option(opts, 'sample_size') ?? '20480';
+    const inferRows = sampleSize(opts, 'JSON');
     checkOptions(opts);
     if (layout && !['auto', 'array', 'newline_delimited'].includes(layout))
       throw new DuckDBError('BINDER', 'Expected JSON format auto, array, or newline_delimited');
-    const inferRows = sample === '-1' ? Number.MAX_SAFE_INTEGER : Number(sample);
-    if (!Number.isSafeInteger(inferRows) || inferRows <= 0)
-      throw new DuckDBError('BINDER', 'JSON sample_size expects a positive integer or -1 for the entire input');
     const format = type === 'ndjson' || layout === 'newline_delimited' ? 'lines' : layout === 'array' ? 'array' : 'auto';
     return scanJson(ctx, paths, compression, format, inferRows, signal);
   }
@@ -87,7 +97,7 @@ async function read(ctx: SessionContext, paths: string[], type: string, opts: Op
     const byName = bool(opts, 'union_by_name', false);
     const filename = option(opts, 'filename') || undefined;
     checkOptions(opts);
-    return explicit || filename ? scanParquet(ctx, paths, byName, filename, signal) : ctx.readParquet(paths.map(parquetLocation));
+    return explicit || filename ? scanParquet(ctx, paths, byName, filename, signal) : ctx.readParquet(paths.map(fileLocation));
   }
   checkOptions(opts);
   if (type === 'arrow') return ctx.readArrow(paths);
@@ -119,10 +129,10 @@ export async function resolveFiles(ctx: SessionContext, statement: Statement, en
         ['BIGINT', 'HUGEINT', 'TIMESTAMP'].includes(arg.type.name) ? arg.expr :
         lake && arg.k === 'typed' && arg.type.k === 'plain' && arg.type.name === 'TIMESTAMP'
           ? { k: 'value' as const, value: arg.value } : arg;
-      const negativeSample = (type === 'json' || type === 'ndjson') && name === 'sample_size' &&
+      const negativeSample = (type === 'csv' || type === 'json' || type === 'ndjson') && name === 'sample_size' &&
         input.k === 'unary' && input.op === '-' && input.expr.k === 'value' && input.expr.value.k === 'number';
       const value = negativeSample ? '-' + literalValue(input.expr) : literalValue(input);
-      if (type === 'parquet' && name === 'filename') {
+      if ((type === 'parquet' || type === 'csv') && name === 'filename') {
         // A quoted 'false' names a column. The boolean false leaves it out.
         if (input.k === 'value' && input.value.k === 'string') {
           if (!value) throw new DuckDBError('BINDER', 'Choose a nonempty filename column name');
@@ -191,9 +201,19 @@ export function parseCopy(sql: string, params: Parameters): Copy {
 }
 
 export async function writeFile(df: AnyFrame, to: NonNullable<Copy['to']>, signal: AbortSignal, databasePath?: string) {
-  const { path, type, options: opts } = to;
-  if (databasePath && [databasePath, databasePath + '.lock'].includes(resolve(path)))
-    throw new DuckDBError('IO', 'Choose a COPY destination separate from the open database');
+  const { type, options: opts } = to;
+  // Resolve the directory once for both the guard and the final rename.
+  const path = databasePath ? join(await realpath(dirname(to.path)), basename(to.path)) : to.path;
+  if (databasePath) {
+    const reserved = (file: string) => file === databasePath ||
+      (file.startsWith(databasePath) && /^\.lock(?:\.recovery)*$/.test(file.slice(databasePath.length)));
+    const target = await realpath(path).catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return path;
+    });
+    if (reserved(path) || reserved(target))
+      throw new DuckDBError('IO', 'Choose a COPY destination separate from the open database');
+  }
   const tmp = join(dirname(path), '.' + randomUUID() + '-' + basename(path));
   const compression = option(opts, 'compression')?.toLowerCase();
   const common = { singleFile: true, signal };

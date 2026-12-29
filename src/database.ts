@@ -57,6 +57,10 @@ function single(sql: string) {
   return parts[0];
 }
 function abortError() { return new DuckDBError('INTERRUPTED', 'Query interrupted'); }
+function queryError(tx: Transaction | undefined, signal: AbortSignal, error: unknown) {
+  if (tx) tx.failed = true;
+  return signal.aborted ? abortError() : asError(error);
+}
 
 async function readArrow(executor: Executor, data: Uint8Array | AsyncIterable<Uint8Array>) {
   const { ctx, signal } = executor;
@@ -118,7 +122,7 @@ export class Connection implements AsyncDisposable {
   private functions = new Set<AnyFunction>();
   private temporary: Entries = new Map();
   private tx?: Transaction;
-  private managed = false;
+  private managed?: 'active' | 'draining';
   private closing?: Promise<void>;
 
   /** @internal */
@@ -128,9 +132,9 @@ export class Connection implements AsyncDisposable {
     store.connections.add(this);
   }
   private checkOpen() {
-    if (this.closing || this.store.closed) throw new DuckDBError('CLOSED', 'Connection is closed');
+    if (this.closed) throw new DuckDBError('CLOSED', 'Connection is closed');
   }
-  get closed() { return !!this.closing || this.store.closed; }
+  get closed() { return !!this.closing || this.store.closed || this.managed === 'draining'; }
   get inTransaction() { return !!this.scope.getStore()?.tx || !!this.tx; }
 
   private environment(): Environment {
@@ -149,7 +153,7 @@ export class Connection implements AsyncDisposable {
         signal.throwIfAborted();
         return await task(signal);
       } catch (error) {
-        throw signal.aborted ? abortError() : asError(error);
+        throw queryError(this.tx, signal, error);
       } finally { this.running.delete(controller); }
     });
   }
@@ -219,12 +223,7 @@ export class Connection implements AsyncDisposable {
       await using executor = new Executor(this.environment(), signal);
       setup?.(executor);
       const prepared = plan ? bind(plan, parameters) : executor.parse(text, parameters);
-      try { return await this.execute(executor, prepared); }
-      catch (error) {
-        const err = asError(error);
-        if (this.tx && !['PARSER', 'BINDER', 'CATALOG', 'PARAMETER', 'TRANSACTION'].includes(err.code)) this.tx.failed = true;
-        throw err;
-      }
+      return await this.execute(executor, prepared);
     };
     // Autocommit writers take their snapshot after earlier writers have published.
     const first = tokens(text)[0]?.upper;
@@ -257,10 +256,10 @@ export class Connection implements AsyncDisposable {
   async get<T extends object = Row>(sql: string, parameters?: Parameters): Promise<T | undefined> { return (await this.query<T>(sql, parameters)).rows[0]; }
 
   async prepare<T extends object = Row>(sql: string): Promise<PreparedStatement<T>> {
-    const text = single(sql);
     const scoped = this.scope.getStore();
-    if (scoped) return scoped.prepare<T>(text);
+    if (scoped) return scoped.prepare<T>(sql);
     return this.enqueue(async signal => {
+      const text = single(sql);
       await using executor = new Executor(this.environment(), signal);
       const plan = tokens(text)[0].upper === 'COPY' ? undefined : executor.parse(text);
       return new PreparedStatement<T>(text, (params, options) => {
@@ -278,12 +277,15 @@ export class Connection implements AsyncDisposable {
       Object.assign(child.options, this.options);
       child.temporary = this.temporary;
       child.functions = new Set(this.functions);
-      child.managed = true;
+      child.managed = 'active';
       child.begin();
       const cancel = () => child.interrupt();
       signal.addEventListener('abort', cancel, { once: true });
       try {
         const value = await this.scope.run(child, () => callback(child));
+        // Seal the queue before taking its tail. Work started later cannot
+        // escape into autocommit while the callback's writes are publishing.
+        child.managed = 'draining';
         await child.queue.idle();
         signal.throwIfAborted();
         await child.finish(true);
@@ -291,54 +293,59 @@ export class Connection implements AsyncDisposable {
         return value;
       } finally {
         signal.removeEventListener('abort', cancel);
-        child.managed = false;
+        // Queued transaction control must remain blocked even after a throw.
         await child.close();
+        child.managed = undefined;
       }
     });
   }
 
-  private async readFrame(sql: string, parameters: Parameters, signal: AbortSignal, executor: Executor) {
+  private async readFrame(sql: string, parameters: Parameters, signal: AbortSignal, executor: Executor, tx: Transaction | undefined) {
     signal.throwIfAborted();
-    if (this.tx?.failed) throw new DuckDBError('TRANSACTION', 'Transaction aborted. Run ROLLBACK');
+    if (tx?.failed) throw new DuckDBError('TRANSACTION', 'Transaction aborted. Run ROLLBACK');
     const prepared = executor.parse(single(sql), parameters);
     if (prepared.to) throw new DuckDBError('UNSUPPORTED', 'Stream a SELECT query');
     return executor.read(prepared.statement, prepared);
   }
-  private async *scan(sql: string, parameters: Parameters, options: QueryOptions): AsyncGenerator<RecordBatch> {
+  private async *scan(sql: string, parameters: Parameters, options: QueryOptions) {
     const controller = new AbortController();
     const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
     this.running.add(controller);
+    let tx: Transaction | undefined;
     try {
-      const env = await this.enqueue(async () => this.environment(), options);
+      const env = await this.enqueue(async () => {
+        tx = this.tx;
+        return this.environment();
+      }, options);
       await using executor = new Executor(env, signal);
-      const frame = await this.readFrame(sql, parameters, signal, executor);
-      yield* frame.batches({ signal });
-    } catch (error) { throw signal.aborted ? abortError() : asError(error); }
+      const frame = await this.readFrame(sql, parameters, signal, executor, tx);
+      // A buffered batch can outlive its transaction while the consumer pauses.
+      for await (const batch of frame.batches({ signal })) yield { batch, signal, tx };
+    } catch (error) { throw queryError(tx, signal, error); }
     finally { this.running.delete(controller); }
   }
   async *batches(sql: string, parameters: Parameters = [], options: QueryOptions = {}): AsyncGenerator<RecordBatch> {
     const target = this.scope.getStore() ?? this;
-    for await (const batch of target.scan(sql, parameters, options)) yield ownedBatch(batch);
+    for await (const { batch } of target.scan(sql, parameters, options)) yield ownedBatch(batch);
   }
   async *stream<T extends object = Row>(sql: string, parameters: Parameters = [], options: QueryOptions = {}): AsyncGenerator<T> {
     const target = this.scope.getStore() ?? this;
-    const controller = new AbortController();
-    target.running.add(controller);
-    try {
-      for await (const batch of target.scan(sql, parameters, options)) {
-        for (const row of rowsOf<T>(batch, columnsOf(batch.schema), target.options)) {
-          if (controller.signal.aborted || options.signal?.aborted || target.closed) throw abortError();
-          yield row;
+    for await (const { batch, signal, tx } of target.scan(sql, parameters, options)) {
+      for (const row of rowsOf<T>(batch, columnsOf(batch.schema), target.options)) {
+        if (signal.aborted || target.closed) {
+          if (tx) tx.failed = true;
+          throw abortError();
         }
+        yield row;
       }
-    } finally { target.running.delete(controller); }
+    }
   }
   async toArrow(sql: string, parameters: Parameters = [], options: QueryOptions = {}): Promise<Uint8Array> {
     const scoped = this.scope.getStore();
     if (scoped) return scoped.toArrow(sql, parameters, options);
     return this.enqueue(async signal => {
       await using executor = new Executor(this.environment(), signal);
-      return (await this.readFrame(sql, parameters, signal, executor)).toArrow({ signal });
+      return (await this.readFrame(sql, parameters, signal, executor, this.tx)).toArrow({ signal });
     }, options);
   }
 

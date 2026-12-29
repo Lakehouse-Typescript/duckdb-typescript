@@ -1,8 +1,8 @@
-import { Schema, type RecordBatch } from 'datafusion-typescript';
-import { MemTable, type LogicalExpr } from 'datafusion-typescript/engine';
+import { DataType, Schema, type RecordBatch } from 'datafusion-typescript';
+import { MemTable, nodes, type LogicalExpr } from 'datafusion-typescript/engine';
 import { vectorValues } from 'datafusion-typescript/arrow';
 import { DuckDBError } from './errors.js';
-import { checkRange } from './hugeint.js';
+import { checkRange, wideInteger } from './hugeint.js';
 import type { Check, Macro } from './definitions.js';
 import { fold, nameOf, type Ident, type Of } from './sql.js';
 
@@ -39,9 +39,13 @@ export function rowCount(table: MemTable): number {
 
 export function copyTable(source: MemTable, batches = source.partitions, schema = source.schema): MemTable {
   const defaults: Record<string, LogicalExpr> = Object.create(null);
-  for (const name of schema.names()) {
+  for (const { name, type } of schema.fields) {
     const value = source.columnDefault(name);
-    if (value) defaults[name] = value;
+    if (!value) continue;
+    // Omitted columns use the stored default directly at bind time.
+    defaults[name] = wideInteger(type) &&
+      new nodes.Projection([value], new nodes.EmptyRelation(false)).schema.field(0).type.kind === 'Boolean'
+      ? value.cast(DataType.Int8) : value;
   }
   // A writer replaces partition arrays. Batches are immutable and stay shared with readers.
   return new MemTable(schema, batches, { constraints: source.constraints, defaults });
@@ -68,32 +72,91 @@ function keyPart(v: unknown): unknown {
   return v;
 }
 
+export type UniqueValue = string | number | bigint | boolean;
 export function keysFor(batch: RecordBatch, indices: readonly number[]) {
   const columns = indices.map(i => vectorValues(batch.columns[i], { integers: 'bigint', dates: 'string' }));
+  // A column has a fixed type. Primitive values already compare by value in
+  // a Map and need no tuple allocation or decimal string for each input row.
+  if (columns.length === 1) {
+    const [values] = columns;
+    return (row: number): UniqueValue | null => {
+      const value = values[row];
+      if (value === null || typeof value === 'number' || typeof value === 'bigint' ||
+          typeof value === 'string' || typeof value === 'boolean') return value;
+      return JSON.stringify(keyPart(value));
+    };
+  }
   return (row: number) => columns.some(col => col[row] === null) ? null :
     JSON.stringify(columns.map(col => keyPart(col[row])));
 }
 
-export function validate(table: MemTable, name: string): void {
-  const seen = table.constraints.map(() => new Set<string>());
-  for (const batch of table.partitions.flat()) {
+// Positions follow the table's scan order. Immutable layers let a small append
+// keep the old index and let a replacement find just the batches it touches.
+class KeyIndex {
+  constructor(private readonly layers: readonly ReadonlyMap<UniqueValue, number>[] = []) {}
+  position(key: UniqueValue) {
+    for (const layer of this.layers) {
+      const position = layer.get(key);
+      if (position !== undefined) return position;
+    }
+    return undefined;
+  }
+  has(key: UniqueValue) { return this.position(key) !== undefined; }
+  append(added: Map<UniqueValue, number>) {
+    if (!added.size) return this;
+    let i = 0;
+    while (i < this.layers.length && this.layers[i].size <= 2 * added.size) {
+      for (const [key, position] of this.layers[i++]) added.set(key, position);
+    }
+    return new KeyIndex([added, ...this.layers.slice(i)]);
+  }
+}
+const indexes = new WeakMap<MemTable, KeyIndex[]>();
+export function keyIndex(table: MemTable, constraint: MemTable['constraints'][number]) {
+  const keys = indexes.get(table) ?? validate(table, 'table');
+  return keys[table.constraints.indexOf(constraint)];
+}
+
+export type WriteDelta = { base: MemTable; batches: RecordBatch[] } & (
+  { kind: 'append' | 'nonKeyUpdate' } | { kind: 'replace'; appended: RecordBatch[] }
+);
+export function validate(table: MemTable, name: string, delta?: WriteDelta): KeyIndex[] {
+  // A multi-partition sink can append to an earlier partition. Rebuild its
+  // positions rather than assuming every new row follows all existing rows.
+  const previous = delta && !(delta.kind === 'append' && table.partitions.length > 1)
+    ? indexes.get(delta.base) : undefined;
+  const changed = delta && previous ? delta.batches : table.partitions.flat();
+  for (const batch of changed) {
     for (const [i, field] of table.schema.fields.entries()) {
       if (!field.nullable && batch.columns[i].nullCount)
         throw new DuckDBError('CONSTRAINT', `NOT NULL constraint failed on ${name}.${field.name}`);
     }
+  }
+  // Replaced rows retain the position and key used to find them. A nullable
+  // unique key never matches, so those rows always belong to the append.
+  let added = changed;
+  if (previous && delta?.kind === 'nonKeyUpdate') added = [];
+  if (previous && delta?.kind === 'replace') added = delta.appended;
+  const seen = table.constraints.map(() => new Map<UniqueValue, number>());
+  let start = delta && previous && added.length && seen.length ? rowCount(delta.base) : 0;
+  for (const batch of added) {
     for (const [k, constraint] of table.constraints.entries()) {
       const getKey = keysFor(batch, constraint.columns);
       for (let i = 0; i < batch.numRows; i++) {
         const key = getKey(i);
         if (key === null) continue;
-        if (seen[k].has(key)) {
+        if (seen[k].has(key) || previous?.[k].has(key)) {
           const names = constraint.columns.map(j => table.schema.fields[j].name);
           throw new DuckDBError('CONSTRAINT', `Duplicate key for ${name} (${names.join(', ')})`);
         }
-        seen[k].add(key);
+        seen[k].set(key, start + i);
       }
     }
+    start += batch.numRows;
   }
+  const keys = seen.map((entries, k) => (previous?.[k] ?? new KeyIndex()).append(entries));
+  indexes.set(table, keys);
+  return keys;
 }
 
 // Writers share immutable batches. Check each batch once, before publication,

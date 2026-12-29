@@ -15,6 +15,13 @@ export const str = (value: string) => "'" + value.replaceAll("'", "''") + "'";
 export const fold = (s: string) => s.replace(/[A-Z]/g, c => c.toLowerCase());
 export const nameOf = (id: Ident) => id.quote ? id.value : fold(id.value);
 
+// DuckDB's INT8 means BIGINT, while UINT8 means UTINYINT.
+export const integerAliases = new Map(Object.entries({
+  INT1: 'TINYINT', SHORT: 'SMALLINT', INT16: 'SMALLINT', INT32: 'INTEGER', INTEGRAL: 'INTEGER',
+  SIGNED: 'INTEGER', INT64: 'BIGINT', LONG: 'BIGINT', OID: 'BIGINT', INT128: 'HUGEINT',
+  UINT8: 'UTINYINT', UINT16: 'USMALLINT', UINT32: 'UINTEGER', UINT64: 'UBIGINT',
+}));
+
 export interface Token {
   text: string;
   upper: string;
@@ -117,13 +124,20 @@ export function normalizeSQL(sql: string): string {
   }
   if (sql.slice(last).includes('/*')) changes.push({ start: last, end: sql.length, value: '' });
   for (const [i, t] of all.entries()) {
+    // Some integer names parse as column names followed by a quoted alias.
+    // Spell a typed literal as CAST so all widths use the same conversion.
+    const next = all[i + 1];
+    if (next?.kind === 'string' && t.kind === 'word' && !['.', ':', 'AS', 'FROM', 'JOIN'].includes(all[i - 1]?.upper) &&
+        (integerAliases.has(t.upper) || /^(U?(TINYINT|SMALLINT|INT|INTEGER|BIGINT)|INT[248]|HUGEINT)$/.test(t.upper))) {
+      changes.push({ ...t, value: 'CAST(' }, { start: next.end, end: next.end, value: ' AS ' + t.upper + ')' });
+    }
     if (t.upper === 'ASOF') {
       const outer = all[i + 1]?.upper === 'LEFT';
       const join = i + (outer ? 2 : 1);
       if (all[join]?.upper === 'JOIN') {
         const clause = all.slice(join + 1).find(x => x.depth === t.depth &&
           ['ON', 'USING', 'MATCH_CONDITION', 'WHERE', 'JOIN'].includes(x.upper));
-        if (clause?.upper === 'ON') {
+        if (clause?.upper === 'ON' || clause?.upper === 'USING') {
           if (outer) changes.push({ ...all[i + 1], value: '' });
           changes.push({ start: clause.start, end: clause.start,
             value: `MATCH_CONDITION(__asof_${outer ? 'left' : 'inner'}) ` });
@@ -171,15 +185,19 @@ function literal(v: Literal): Expr {
     if (!Number.isFinite(v)) return cast(stringExpr(String(v)), 'DOUBLE');
     if (Number.isInteger(v) && !Number.isSafeInteger(v))
       throw new DuckDBError('PARAMETER', 'Use bigint for integers outside the safe number range');
+    const magnitude: Expr & { boundDecimal?: true } = numberExpr(Math.abs(v));
     if (!Number.isInteger(v)) {
       // Decimal256 has room for 76 places. Smaller fractions still fit in a DOUBLE.
       const text = String(v);
       const exponent = /(?:\.(\d+))?e-(\d+)$/.exec(text);
       if (exponent && Number(exponent[2]) + (exponent[1]?.length ?? 0) > 76)
         return cast(stringExpr(text), 'DOUBLE');
+      // JavaScript can print a decimal parameter in scientific notation.
+      // Keep the original text for its column name and the decimal type for planning.
+      if (exponent) magnitude.boundDecimal = true;
     }
     // The parser represents a leading minus as an operator on an unsigned token.
-    return v < 0 ? { k: 'unary', op: '-', expr: numberExpr(-v) } : numberExpr(v);
+    return v < 0 ? { k: 'unary', op: '-', expr: magnitude } : magnitude;
   }
   if (v instanceof Date) {
     if (!Number.isFinite(v.getTime())) throw new DuckDBError('PARAMETER', 'Invalid Date');
