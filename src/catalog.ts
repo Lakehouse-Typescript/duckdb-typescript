@@ -2,6 +2,7 @@ import { Schema, type RecordBatch } from 'datafusion-typescript';
 import { MemTable, type LogicalExpr } from 'datafusion-typescript/engine';
 import { vectorValues } from 'datafusion-typescript/arrow';
 import { DuckDBError } from './errors.js';
+import { checkRange } from './hugeint.js';
 import type { Check, Macro } from './definitions.js';
 import { fold, nameOf, type Ident, type Of } from './sql.js';
 
@@ -95,8 +96,23 @@ export function validate(table: MemTable, name: string): void {
   }
 }
 
+// Writers share immutable batches. Check each batch once, before publication,
+// and keep older snapshots available for repair.
+const checkedBatches = new WeakSet<RecordBatch>();
+export function checkWrite(table: MemTable) {
+  for (const partition of table.partitions) {
+    for (const batch of partition) {
+      if (checkedBatches.has(batch)) continue;
+      for (const column of batch.columns) checkRange(column);
+      checkedBatches.add(batch);
+    }
+  }
+}
+
 export function fromBatches(schema: Schema, batches: RecordBatch[]): Table {
-  return { kind: 'table', table: new MemTable(schema, [batches]) };
+  const table = new MemTable(schema, [batches]);
+  checkWrite(table);
+  return { kind: 'table', table };
 }
 
 export function mergeCatalog(base: Catalog, next: Catalog, current: Catalog): Catalog {

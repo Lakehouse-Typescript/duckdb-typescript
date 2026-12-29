@@ -201,6 +201,26 @@ try {
 
 Individual statements in a script commit as they succeed. Use `BEGIN`, `COMMIT` and `ROLLBACK` for explicit transaction control. Writers on separate tables can commit independently. Two overlapping transactions writing the same table produce a `DuckDBError` with code `CONFLICT` for the later commit. Retry the complete transaction against a fresh snapshot. File exports take effect separately from catalog transactions.
 
+### Replay a batch
+
+Use a primary key or unique constraint to identify a previously imported row.
+Here each tenant can have its own order 42. Run the insert twice to see the
+first call return two rows and the second return an empty result.
+
+```sql
+CREATE TABLE orders (
+  tenant VARCHAR, id BIGINT, receipt VARCHAR UNIQUE, PRIMARY KEY (tenant, id)
+);
+INSERT INTO orders VALUES ('east', 42, 'e42'), ('west', 42, 'w42')
+  ON CONFLICT (tenant, id) DO NOTHING
+  RETURNING tenant, id;
+```
+
+Supply every column of the chosen key in any order. The first occurrence
+of each new key wins. A new order that reuses an existing receipt raises
+a constraint error and rolls back the statement. Use `ON CONFLICT DO NOTHING`
+to skip conflicts on any unique key.
+
 ## Values and execution options
 
 | Option | Default | Other choices |

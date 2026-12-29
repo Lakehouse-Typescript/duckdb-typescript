@@ -75,12 +75,14 @@ FROM (VALUES (10,2), (20,4)) t(amount_net, amount_tax);
 
 Column patterns use JavaScript regular expressions. Percentage limits materialize the input once, round the row count down and then apply the offset. Integer sums use a widened accumulator. The Arrow representation for `HUGEINT` is a scale-zero Decimal256 with at least 39 digits. The row API converts those values to integers, including within lists and structs.
 
+`HUGEINT` stores signed 128-bit values from −2¹²⁷ through 2¹²⁷ − 1. Table writes check the range before publishing the batch, so a failed write keeps the previous rows intact. Use `TRY_CAST(raw_id AS HUGEINT)` to turn out-of-range input into `NULL` while keeping valid IDs.
+
 ## Catalog and writes
 
 - Create schemas, regular and temporary tables, tables from queries, views and scalar SQL macros. Use `CREATE OR REPLACE`, `IF NOT EXISTS` and `DROP` for lifecycle operations.
 - Insert by position or name, use `DEFAULT` in individual values and assignments, update rows, delete rows, truncate tables and project affected rows with `RETURNING`.
 - Filter `UPDATE` and `DELETE` with `IN`, `NOT IN` and correlated `EXISTS` or `NOT EXISTS` subqueries. Use scalar queries and correlated aggregates in `SET`. Each statement reads the original rows and reports the affected count or the requested `RETURNING` columns.
-- Enforce `NOT NULL`, single or composite primary keys, unique keys and scalar `CHECK` constraints. `INSERT OR IGNORE` and `ON CONFLICT DO NOTHING` skip conflicting keys. `INSERT OR REPLACE` works with a single conflict key.
+- Enforce `NOT NULL`, single or composite primary keys, unique keys and scalar `CHECK` constraints. `INSERT OR IGNORE` and `ON CONFLICT DO NOTHING` skip conflicting keys. [Choose a conflict target](GUIDE.md#replay-a-batch) with `ON CONFLICT (tenant, id) DO NOTHING`. `INSERT OR REPLACE` works with a single conflict key.
 - Inspect user objects with `SHOW TABLES`, `DESCRIBE`, `PRAGMA table_info`, `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()` and selected `information_schema` fields.
 - Use `EXPLAIN` and `EXPLAIN ANALYZE` to inspect the shared planner's operators. Register TypeScript functions with `registerFunction` and the exported `udf`, `asyncUdf` and `udaf` builders.
 

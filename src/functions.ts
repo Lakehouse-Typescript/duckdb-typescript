@@ -2,7 +2,8 @@ import { DataType as D, columnUdf, udf, type SessionContext } from 'datafusion-t
 import { IntervalValue, Scalar, Vector, isDecimal, isFloat, isInteger, type Datum, type Raw } from 'datafusion-typescript/arrow';
 import { signature } from 'datafusion-typescript/engine';
 import { DuckDBError } from './errors.js';
-import { sqlType, wideInteger } from './result.js';
+import { sqlType } from './result.js';
+import { checkedCast, wideInteger } from './hugeint.js';
 
 // Floor each instant independently. Integer division alone rounds pre-epoch values toward zero.
 function period(ns: bigint, width: bigint) {
@@ -241,6 +242,7 @@ function epoch(input: Datum): Datum {
 // DECIMAL casts round half away from zero. Floating point casts break ties to even.
 function integerInput(input: Datum): Datum {
   const type = input.type;
+  if (type.kind === 'Boolean') return mapValues(input, D.Int8, Number);
   if (isDecimal(type) && type.scale > 0) {
     const unit = 10n ** BigInt(type.scale);
     return mapValues(input, type, v => {
@@ -281,8 +283,13 @@ export function installFunctions(ctx: SessionContext) {
     returnType: () => D.Float64, invoke: ([arg]) => epoch(arg) });
   registry.add({ name: 'typeof', signature: unary, returnType: () => D.Utf8,
     invoke: ([arg]) => Scalar.utf8(arg.type.kind === 'Null' ? '"NULL"' : sqlType(arg.type)) });
-  registry.add({ name: '__duck_integer_input', signature: unary, returnType: args => args.types[0],
+  registry.add({ name: '__duck_integer_input', signature: unary,
+    returnType: args => args.types[0].kind === 'Boolean' ? D.Int8 : args.types[0],
     invoke: ([arg]) => integerInput(arg) });
+  for (const tolerant of [false, true]) {
+    registry.add({ name: tolerant ? '__duck_try_hugeint' : '__duck_hugeint', signature: unary,
+      returnType: args => args.types[0], invoke: ([arg]) => checkedCast(arg, tolerant) });
+  }
   registry.add({ name: '__duck_length', signature: unary, returnType: () => D.Int64,
     invoke: ([arg]) => mapValues(arg, D.Int64, value => {
       if (typeof value === 'string') return [...value].length;

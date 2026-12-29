@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { DataFrame, SessionContext, type AnyFunction, type Parameters, type Row, type Schema } from 'datafusion-typescript';
+import { DataFrame, Schema, SessionContext, type AnyFunction, type Parameters, type Row } from 'datafusion-typescript';
 import { Engine, MemTable, MemorySchema, TableRef, type LogicalPlan, type Statement } from 'datafusion-typescript/engine';
 import type { StoreRegistration } from './stores.js';
-import { copyTable, keyOf, newTable, parts, rowCount, schemaOf, tableKey, validate,
+import { checkWrite, copyTable, keyOf, newTable, parts, rowCount, schemaOf, tableKey, validate,
   type Catalog, type Entries, type Entry, type Table } from './catalog.js';
 import { adapt } from './dialect.js';
 import { columnSyntax } from './columns.js';
@@ -12,7 +12,7 @@ import { Names, ObjectNames } from './names.js';
 import { DuckDBError } from './errors.js';
 import { parseCopy, resolveFiles, writeFile, type Copy } from './files.js';
 import { installFunctions } from './functions.js';
-import { indexed, insert, modify, type Conflict, type Mutation } from './mutations.js';
+import { bindConflict, conflictTarget, indexed, insert, modify, type Conflict, type Mutation } from './mutations.js';
 import { parseReshape, pivotSource, reshapeSQL, type Reshape } from './reshape.js';
 import { changed, columnsOf, empty, QueryResult, rowsOf, sqlType, type ResultOptions } from './result.js';
 import { bind, edit, fold, ident, nameOf, normalizeSQL, tokens, transform, type Of, type Expr, type Ident } from './sql.js';
@@ -157,10 +157,11 @@ export class Executor implements AsyncDisposable {
         conflict = top[2].upper === 'IGNORE' ? 'ignore' : 'replace';
         changes.push({ start: top[1].start, end: top[2].end, value: '' });
       }
-      if (top.slice(-4).map(t => t.upper).join(' ') === 'ON CONFLICT DO NOTHING') {
+      const targeted = top.slice(-6).map(t => t.upper).join(' ') === 'ON CONFLICT ( ) DO NOTHING';
+      if (targeted || top.slice(-4).map(t => t.upper).join(' ') === 'ON CONFLICT DO NOTHING') {
         if (conflict) throw new DuckDBError('PARSER', 'Choose one conflict clause');
-        conflict = 'ignore';
-        changes.push({ start: top.at(-4)!.start, end: sql.length, value: '' });
+        conflict = targeted ? conflictTarget(sql.slice(top.at(-4)!.end, top.at(-3)!.start)) : 'ignore';
+        changes.push({ start: top.at(targeted ? -6 : -4)!.start, end: sql.length, value: '' });
       }
       const i = top.findIndex((t, j) => t.upper === 'BY' && top[j + 1]?.upper === 'NAME');
       if (i > 1 && !top.slice(0, i).some(t => ['SELECT', 'WITH', 'VALUES', 'FROM'].includes(t.upper))) {
@@ -255,6 +256,7 @@ export class Executor implements AsyncDisposable {
   }
 
   private async validate(entry: Table, name: string) {
+    checkWrite(entry.table);
     validate(entry.table, name);
     if (!entry.checks?.length) return;
     this.ctx.register('__checked', entry.table);
@@ -349,6 +351,17 @@ export class Executor implements AsyncDisposable {
     return { ...s, source: { ...s.source, body: { ...body, rows } } };
   }
 
+  private conflictWrite(s: Of<'insert'>) {
+    const key = tableKey(s.table), [, name] = parts(key), entry = this.visible.get(key);
+    if (entry?.kind !== 'table') throw new DuckDBError('CATALOG', 'Unknown target table ' + name);
+    // VALUES inherits target nullability. Check NOT NULL on the rows that survive
+    // DO NOTHING, while SELECTs in the source still see the original table.
+    const target = ident('__insert_' + randomUUID().replaceAll('-', ''));
+    const schema = new Schema(entry.table.schema.fields.map(field => field.withNullable(true)));
+    this.ctx.register(target.value, copyTable(entry.table, [[]], schema));
+    return { key, name, alias: ident(name), statement: { ...s, table: [target] } };
+  }
+
   private indexedWrite(s: Of<'update'> | Of<'delete'>) {
     if (s.k === 'delete' && (s.tables.length || s.limit || s.from.length !== 1))
       return unsupported('DELETE with multiple targets or a limit');
@@ -386,20 +399,23 @@ export class Executor implements AsyncDisposable {
       statement = new Names(this.ctx).bind({ ...statement, columns: source.schema.toArrow().names().map(n => [ident(n)]) });
     }
     // Subqueries can become joins, which the ordinary table filter cannot represent.
-    const matched = (statement.k === 'update' || statement.k === 'delete') && (returning || hasSubquery(statement))
-      ? this.indexedWrite(statement) : undefined;
+    const matched = statement.k === 'insert' && conflict && conflict !== 'replace'
+      ? this.conflictWrite(statement)
+      : (statement.k === 'update' || statement.k === 'delete') && (returning || hasSubquery(statement))
+        ? this.indexedWrite(statement) : undefined;
     const plan = await this.engine.sql(matched?.statement ?? statement);
     if (plan.kind !== 'dml' || !(plan.target instanceof MemTable)) return unsupported('write target');
     const name = matched?.name ?? plan.table.table;
     const key = matched?.key ?? keyOf(plan.table.schema ?? 'main', name), entry = this.visible.get(key);
     if (entry?.kind !== 'table') throw new DuckDBError('CATALOG', 'Unknown target table');
     if (matched || returning || conflict) {
+      const bound = bindConflict(entry.table, conflict);
       const batches = await this.frame(plan.input).collect();
       let result: Mutation;
       if (statement.k === 'insert') {
         if (statement.overwrite) return unsupported('OVERWRITE with RETURNING');
         const specified = new Set(statement.columns.map(c => nameOf(c[0])));
-        result = insert(entry.table, batches, conflict, specified);
+        result = insert(entry.table, batches, bound, specified);
       } else result = modify(entry.table, batches, statement.k === 'delete');
       await this.validate({ ...entry, table: result.table }, name);
       const count = result.affected.reduce((n, batch) => n + batch.numRows, 0);

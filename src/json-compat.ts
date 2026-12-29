@@ -1,7 +1,7 @@
-import { DataType as D, defineTable, RecordBatch, Schema, type DataType, type Field, type Vector } from 'datafusion-typescript';
+import { DataType as D, defineTable, RecordBatch, Schema, type DataType, type Field } from 'datafusion-typescript';
 import { castVector } from 'datafusion-typescript/arrow';
 import { inferJsonSchema, readJson } from 'datafusion-typescript/files';
-import { DuckDBError } from './errors.js';
+import { checkRange } from './hugeint.js';
 
 // DataFusion 0.1.0 infers Float64 for both wide integers and real numbers.
 // Repeat inference only for ambiguous schemas. Shorten long digit runs in the
@@ -66,16 +66,6 @@ function exact(type: DataType): DataType {
   if (type.kind === 'Struct') return D.Struct(type.fields.map(f => f.withType(exact(f.type))));
   if (type.kind === 'List') return D.List(type.item.withType(exact(type.item.type)));
   return type;
-}
-
-function checkRange(vector: Vector) {
-  if (vector.type.kind === 'Decimal256') {
-    for (const value of vector) {
-      if (typeof value === 'bigint' && BigInt.asIntN(128, value) !== value)
-        throw new DuckDBError('EXECUTION', 'JSON integer exceeds the signed HUGEINT range');
-    }
-  }
-  for (const child of vector.children) checkRange(child);
 }
 
 export function checkedTable(schema: Schema, lines: boolean, open: (signal: AbortSignal) => AsyncIterable<Uint8Array>) {

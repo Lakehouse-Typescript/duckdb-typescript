@@ -293,6 +293,16 @@ function projections(query: Select, sources: Names): Select {
   return { ...query, items, where: query.where && substitute(query.where, aliases) };
 }
 
+function containsHugeInt(type: Extract<Expr, { k: 'cast' }>['type']): boolean {
+  switch (type.k) {
+    case 'plain': return type.name === 'HUGEINT';
+    case 'array': return containsHugeInt(type.item);
+    case 'struct': return type.fields.some(field => containsHugeInt(field.type));
+    case 'map': return containsHugeInt(type.key) || containsHugeInt(type.value);
+    default: return false;
+  }
+}
+
 export function adapt(statement: Statement, names: Names): Statement {
   const named = transform(statement, node => {
     if (node.k === 'fullQuery') return setOrder(node as unknown as Query);
@@ -300,14 +310,24 @@ export function adapt(statement: Statement, names: Names): Statement {
     const query = node as unknown as Select;
     return projections(query, names);
   });
-  return transform(named, node => {
-    if (node.k === 'plain' && node.name === 'HUGEINT') return { ...node, name: 'DECIMAL', args: [39, 0] };
+  let hasHugeInt = false;
+  const adapted = transform(named, node => {
+    if (node.k === 'plain' && node.name === 'HUGEINT') hasHugeInt = true;
     if (node.k === 'custom' && Array.isArray(node.name) && node.name.length === 1 && nameOf(node.name[0]) === 'uinteger')
       return { k: 'plain', name: 'INTEGER', args: [], unsigned: true, tz: 'none' };
     if (node.k === 'plain' && (node.name === 'DECIMAL' || node.name === 'NUMERIC') && Array.isArray(node.args) && !node.args.length)
       return { ...node, args: [18, 3] };
+    if (node.k === 'typed') {
+      const e = node as unknown as Extract<Expr, { k: 'typed' }>;
+      if (containsHugeInt(e.type)) return call('__duck_hugeint', [e]);
+    }
     if (node.k === 'cast') {
       const e = node as unknown as Extract<Expr, { k: 'cast' }>;
+      if (containsHugeInt(e.type)) {
+        const tolerant = e.kind === 'TRY_CAST' || e.kind === 'SAFE_CAST';
+        const expr = e.type.k === 'plain' ? call('__duck_integer_input', [e.expr]) : e.expr;
+        return call(tolerant ? '__duck_try_hugeint' : '__duck_hugeint', [{ ...e, expr }]);
+      }
       if (e.type.k === 'plain' && /^(U?(TINYINT|SMALLINT|INT|INTEGER|BIGINT)|INT[248])$/.test(e.type.name))
         return { ...e, expr: call('__duck_integer_input', [e.expr]) };
     }
@@ -330,4 +350,7 @@ export function adapt(statement: Statement, names: Names): Statement {
     }
     return node;
   });
+  // Preserve the target type until CAST and TRY_CAST have chosen their range check.
+  return hasHugeInt ? transform(adapted, node => node.k === 'plain' && node.name === 'HUGEINT'
+    ? { ...node, name: 'DECIMAL', args: [39, 0] } : node) : adapted;
 }

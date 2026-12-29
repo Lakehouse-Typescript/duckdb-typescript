@@ -1,6 +1,6 @@
 import { type DataType, RecordBatch, type Row, Schema, Vector } from 'datafusion-typescript';
 import { isDecimal, vectorValues, typeToString } from 'datafusion-typescript/arrow';
-import { DuckDBError } from './errors.js';
+import { checkedInteger, wideInteger } from './hugeint.js';
 
 export interface Column { name: string; type: string; nullable: boolean }
 export interface ResultOptions {
@@ -16,9 +16,6 @@ const simple: Record<string, string> = {
   Binary: 'BLOB', BinaryView: 'BLOB', FixedSizeBinary: 'BLOB', LargeBinary: 'BLOB',
   Utf8: 'VARCHAR', Utf8View: 'VARCHAR', LargeUtf8: 'VARCHAR', Interval: 'INTERVAL', Time32: 'TIME', Time64: 'TIME',
 };
-export function wideInteger(type: DataType) {
-  return type.kind === 'Decimal256' && type.precision > 38 && type.scale === 0;
-}
 
 export function sqlType(type: DataType): string {
   if (wideInteger(type)) return 'HUGEINT';
@@ -77,9 +74,7 @@ function convert(value: unknown, type: DataType, options: ResultOptions): unknow
   if (type.kind === 'Dictionary') return convert(value, type.value, options);
   if (type.kind === 'RunEndEncoded') return convert(value, type.values.type, options);
   if (wideInteger(type)) {
-    const n = BigInt(value as string | bigint);
-    if (BigInt.asIntN(128, n) !== n) throw new DuckDBError('EXECUTION', 'Integer exceeds the signed HUGEINT range');
-    value = n;
+    value = checkedInteger(BigInt(value as string | bigint));
   } else if (isDecimal(type) && options.decimals === 'number') return Number(value);
   if (typeof value === 'bigint') {
     if (options.integers === 'bigint') return value;
