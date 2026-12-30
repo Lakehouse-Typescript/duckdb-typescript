@@ -1,5 +1,5 @@
 import { DataType, Schema, type RecordBatch } from 'datafusion-typescript';
-import { MemTable, nodes, type LogicalExpr } from 'datafusion-typescript/engine';
+import { MemTable, nodes, type LogicalExpr, type TableProvider } from 'datafusion-typescript/engine';
 import { vectorValues } from 'datafusion-typescript/arrow';
 import { DuckDBError } from './errors.js';
 import { checkRange, wideInteger } from './hugeint.js';
@@ -17,7 +17,12 @@ export interface View {
   definition: Of<'createView'>;
   schema: Schema;
 }
-export type Entry = Table | View;
+export interface ExternalTable {
+  kind: 'scan';
+  provider: TableProvider;
+  definition?: never;
+}
+export type Entry = Table | View | ExternalTable;
 export type Entries = Map<string, Entry>;
 export interface Catalog {
   schemas: Set<string>;
@@ -32,7 +37,10 @@ export function tableKey(name: readonly Ident[]): string {
     throw new DuckDBError('CATALOG', 'Expected a table name in the current database');
   return keyOf(name.length > 1 ? nameOf(name.at(-2)!) : 'main', nameOf(name.at(-1)!));
 }
-export function schemaOf(entry: Entry) { return entry.kind === 'view' ? entry.schema : entry.table.schema; }
+export function schemaOf(entry: Entry) {
+  if (entry.kind === 'view') { return entry.schema; }
+  return entry.kind === 'scan' ? entry.provider.schema : entry.table.schema;
+}
 export function rowCount(table: MemTable): number {
   return table.partitions.reduce((count, p) => p.reduce((n, b) => n + b.numRows, count), 0);
 }

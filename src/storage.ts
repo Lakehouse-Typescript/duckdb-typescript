@@ -35,6 +35,7 @@ async function writeSnapshot(catalog: Catalog, emit: (bytes: Uint8Array) => Prom
   }
   let start = await write(MAGIC);
   for (const [key, entry] of catalog.entries) {
+    if (entry.kind === 'scan') { throw new DuckDBError('IO', 'Registered snapshots belong to a connection'); }
     // Published entries are immutable. Track byte ranges in just the latest
     // snapshot, so reusing an old table never retains an older database.
     const original = previous?.extents.get(entry);

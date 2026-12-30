@@ -135,6 +135,8 @@ Integer sums use a widened accumulator. The Arrow representation for `HUGEINT` i
 | Arrow IPC | `read_arrow` and `registerArrow` | `COPY ... TO` and `toArrow` |
 | Iceberg | `iceberg_scan` on a local table or metadata JSON, with snapshot and timestamp selection | Use `iceberg-typescript` |
 | Delta Lake | `delta_scan` on a local table, with version and timestamp selection | Use `delta-typescript` |
+| DuckLake | [`registerDuckLake`](GUIDE.md#join-ducklake-and-paimon-snapshots) with a pinned table | Use `ducklake-typescript` |
+| Paimon | [`registerPaimon`](GUIDE.md#join-ducklake-and-paimon-snapshots) with a table handle | Use `paimon-typescript` |
 | Avro | `read_avro` | Use a Parquet or Arrow export for interchange |
 
 File paths also work directly in `FROM 'events.parquet'`. For predictable CSV imports, the default is a header and a comma delimiter. Set `header=false` for a file starting with data and `delim='|'` for pipe-separated values.

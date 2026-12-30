@@ -178,6 +178,33 @@ timestamps, structs, lists and maps. Use the corresponding table library for
 specialized types such as Variant and for writes. Set `externalAccess: false` to
 restrict access to database tables and registered data.
 
+### Join DuckLake and Paimon snapshots
+
+Bind handles from `ducklake-typescript` and `paimon-typescript` to an open
+connection. The [orders example](examples/snapshots.mjs) runs two reports
+and refreshes shipment status between them.
+
+```ts
+const orders = await lake.pinTable('orders', { snapshot: orderVersion });
+const shipments = await openTable('./warehouse/shipments', { tag: 'month-end' });
+await db.registerDuckLake('orders', orders);
+await db.registerPaimon('shipments', shipments);
+const rows = await db.all(
+  'SELECT id, amount, status FROM orders JOIN shipments USING (id) ORDER BY id'
+);
+```
+
+Registration reads the schema. Scans start when SQL requests rows and pass
+the selected columns, compatible equality filters, safe limits and cancellation
+signal to each reader. SQL rechecks the filters. You can also join the handles
+with Arrow data, local tables, Iceberg and Delta scans.
+
+Each handle selects its own version. Choose the versions together for a
+point-in-time report. Keep the lake and storage open and retain both snapshots
+during the queries. Register a new handle under the same name to advance that
+table. The bindings are read-only, temporary and local to the connection.
+`DROP TABLE shipments` releases the binding and leaves the source intact.
+
 ## Query Parquet on S3
 
 Register a bucket on an open database. Every connection to that database can

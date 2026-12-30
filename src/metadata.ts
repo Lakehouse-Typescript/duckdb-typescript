@@ -57,6 +57,9 @@ function records(name: string, catalog: Catalog, visible: Entries, temporary: En
     if (name === 'duckdb_tables' && entry.kind === 'table') {
       rows.push({ ...common, table_name: table, temporary: temp, column_count: fields.length, estimated_size: rowCount(entry.table),
         has_primary_key: entry.table.constraints.some(k => k.kind === 'primaryKey'), sql: tableSQL(schema, table, entry, temp) });
+    } else if (name === 'duckdb_tables' && entry.kind === 'scan') {
+      rows.push({ ...common, table_name: table, temporary: true, column_count: fields.length,
+        estimated_size: null, has_primary_key: false, sql: null });
     } else if (name === 'duckdb_views' && entry.kind === 'view') {
       rows.push({ ...common, view_name: table, temporary: temp, column_count: fields.length, sql: entry.definition.text });
     } else if (name === 'information_schema.tables') {

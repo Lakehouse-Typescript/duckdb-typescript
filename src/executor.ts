@@ -127,6 +127,7 @@ export class Executor implements AsyncDisposable {
     for (const [key, entry] of this.visible) {
       const [schema, name] = parts(key);
       if (entry.kind === 'table') catalog.schema(schema)!.register!(name, copyTable(entry.table));
+      if (entry.kind === 'scan') { catalog.schema(schema)!.register!(name, entry.provider); }
     }
   }
   [Symbol.asyncDispose]() { return this.ctx.close(); }
@@ -335,7 +336,7 @@ export class Executor implements AsyncDisposable {
       } else {
         if (s.object !== 'VIEW' && s.object !== 'TABLE') return unsupported('DROP ' + s.what);
         const entry = this.visible.get(key);
-        if (entry?.kind !== s.object.toLowerCase()) {
+        if ((entry?.kind === 'scan' ? 'table' : entry?.kind) !== s.object.toLowerCase()) {
           if (s.ifExists) continue;
           throw new DuckDBError('CATALOG', 'Unknown ' + s.object.toLowerCase() + ' ' + name);
         }
@@ -448,6 +449,16 @@ export class Executor implements AsyncDisposable {
 
   private async write(s: Of<'insert'> | Of<'update'> | Of<'delete'> | Of<'truncate'>, options: Prepared) {
     const { byName, returning, conflict } = options;
+    let target: readonly Ident[] | undefined;
+    if (s.k === 'insert') { target = s.table; }
+    else if (s.k === 'truncate') { target = s.names[0]; }
+    else {
+      const relation = s.k === 'update' ? s.table.relation : s.from[0]?.relation;
+      if (relation?.k === 'table') { target = relation.name; }
+    }
+    if (target && this.visible.get(tableKey(target))?.kind === 'scan') {
+      throw new DuckDBError('READ_ONLY', 'Registered snapshots are read-only');
+    }
     if (s.k === 'truncate') {
       if (s.unsupported) return unsupported(s.unsupported);
       if (s.names.length !== 1) throw new DuckDBError('PARSER', 'TRUNCATE expects one table');

@@ -3,11 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { type AnyFunction, type DataFrame, type InputRow, type Literal, type Parameters, type RecordBatch,
   type Row, type SchemaLike } from 'datafusion-typescript';
 import { TableRef } from 'datafusion-typescript/engine';
-import { fromBatches, fresh, keyOf, mergeCatalog, type Catalog, type Entries } from './catalog.js';
+import { fromBatches, fresh, keyOf, mergeCatalog, type Catalog, type Entries, type Entry } from './catalog.js';
 import { asError, DuckDBError } from './errors.js';
 import { Executor, session, type Environment, type Options, type Prepared } from './executor.js';
 import { columnsOf, empty, ownedBatch, QueryResult, rowsOf } from './result.js';
 import { bind, ident, nameOf, quote, splitSQL, tokens } from './sql.js';
+import { duckLakeTable, paimonTable, type DuckLakeSnapshot, type PaimonSnapshot } from './files/snapshots.js';
 import { Storage } from './storage.js';
 import { storeOrigin, type StoreRegistration } from './stores.js';
 
@@ -349,21 +350,35 @@ export class Connection implements AsyncDisposable {
     }, options);
   }
 
-  private async registerFrame(name: string, input: (x: Executor) => DataFrame<object> | Promise<DataFrame<object>>,
+  private async registerEntry(name: string, input: (x: Executor, signal: AbortSignal) => Entry | Promise<Entry>,
     options: QueryOptions = {}): Promise<void> {
     const scoped = this.scope.getStore();
-    if (scoped) return scoped.registerFrame(name, input, options);
+    if (scoped) { return scoped.registerEntry(name, input, options); }
     return this.enqueue(async signal => {
       await using x = new Executor(this.environment(), signal);
-      const frame = await input(x);
       const table = /^[\w$]+$/.test(name) ? name : TableRef.parse(name).table;
       const key = keyOf('main', x.objects.table([ident(table)])[0].value);
       const temporary = new Map(x.temporary);
-      temporary.set(key, fromBatches(frame.schema, await frame.collect({ signal })));
+      temporary.set(key, await input(x, signal));
       signal.throwIfAborted();
       if (this.tx) this.tx.temporary = temporary;
       else this.temporary = temporary;
     }, options);
+  }
+  private registerFrame(name: string, input: (x: Executor) => DataFrame<object> | Promise<DataFrame<object>>,
+    options?: QueryOptions) {
+    return this.registerEntry(name, async (x, signal) => {
+      const frame = await input(x);
+      return fromBatches(frame.schema, await frame.collect({ signal }));
+    }, options);
+  }
+  /** Bind an open DuckLake pinned table to this connection. The caller owns the lake. */
+  registerDuckLake(name: string, table: DuckLakeSnapshot) {
+    return this.registerEntry(name, () => ({ kind: 'scan', provider: duckLakeTable(table) }));
+  }
+  /** Bind the current version of a Paimon handle. Register a fresh handle to advance. */
+  registerPaimon<R extends Record<string, unknown>>(name: string, table: PaimonSnapshot<R>) {
+    return this.registerEntry(name, () => ({ kind: 'scan', provider: paimonTable(table) }));
   }
   register<T extends object>(name: string, rows: readonly T[]): Promise<void>;
   register<const S extends SchemaLike>(name: string, rows: readonly InputRow<S>[], schema: S): Promise<void>;

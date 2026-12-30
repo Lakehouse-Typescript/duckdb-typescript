@@ -57,4 +57,4 @@ After `npm run build`, use `node dist/cli.js --help` for options or `node dist/c
 
 Try `node dist/cli.js -json -c "SELECT count(*) AS rows_seen FROM range(10)"`. Compare the count of `10` with the sum of `45` above. To keep the column names when moving the result into a DataFrame, follow the [query example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/independent-packages.md#keep-query-columns).
 
-[Iceberg and Delta Lake](GUIDE.md#query-iceberg-and-delta-lake) · [SQL guide](GUIDE.md) · [Arrow exchange](GUIDE.md#exchange-arrow-data) · [Examples](examples) · [Development](GUIDE.md#development)
+[Iceberg and Delta Lake](GUIDE.md#query-iceberg-and-delta-lake) · [DuckLake and Paimon](GUIDE.md#join-ducklake-and-paimon-snapshots) · [SQL guide](GUIDE.md) · [Arrow exchange](GUIDE.md#exchange-arrow-data) · [Examples](examples) · [Development](GUIDE.md#development)

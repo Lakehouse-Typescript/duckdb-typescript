@@ -61,8 +61,8 @@ function arrowType(type: Type, format: Format): DataType {
 }
 
 // Preserve integer time units even inside nested fields. JavaScript Date would lose sub-millisecond digits.
-function vector(type: DataType, values: unknown[], format: Format): Vector {
-  if (type.kind === 'Timestamp' || type.kind === 'Time64' || (type.kind === 'Date32' && format === 'iceberg'))
+function vector(type: DataType, values: unknown[], format: Format | 'snapshot'): Vector {
+  if (type.kind === 'Timestamp' || type.kind === 'Time64' || (type.kind === 'Date32' && format !== 'delta'))
     return Vector.from(type, values as (number | bigint | null)[]);
   if (type.kind === 'Struct' || type.kind === 'List' || type.kind === 'Map') {
     const validity = values.some(v => v == null) ? Uint8Array.from(values, v => Number(v != null)) : null;
@@ -142,27 +142,39 @@ function provider(format: Format, fields: readonly { name: string; type: Type; n
   read: (options: Read) => Rows): TableProvider {
   const schema = new Schema(fields.map(f => new Field(f.name, arrowType(f.type, format), f.nullable)));
   const types = new Map(fields.filter(f => format === 'delta' || !f.name.includes('.')).map(f => [f.name, f.type]));
+  return projectedTable(schema, f => predicate(f, types, format), (columns, predicates, limit, signal) => {
+    const where: Predicate | undefined = predicates.length > 1 ? { op: 'and', predicates } : predicates[0];
+    return read({ columns, where, limit, signal });
+  }, format);
+}
+
+export function projectedTable<P>(schema: Schema, predicateOf: (expr: LogicalExpr) => P | undefined,
+  read: (columns: string[], filters: P[], limit?: number, signal?: AbortSignal) => Rows,
+  format: Format | 'snapshot' = 'snapshot'): TableProvider {
   return {
     schema,
     // Keep the SQL check for null semantics, especially on Iceberg inequality predicates.
-    supportsFilters: filters => filters.map(f => predicate(f, types, format) ? 'inexact' : 'unsupported'),
+    supportsFilters: filters => filters.map(f => predicateOf(f) !== undefined ? 'inexact' : 'unsupported'),
     async scan(_, { projection, filters, limit }) {
       const output = projection === null ? schema : schema.project(projection);
-      const predicates = filters.map(f => predicate(f, types, format)).filter(p => p !== undefined);
-      const where: Predicate | undefined = predicates.length > 1 ? { op: 'and', predicates } : predicates[0];
+      const predicates = filters.map(predicateOf).filter((p): p is P => p !== undefined);
       const columns = output.names();
       return new StreamingTableExec(output, [{
         schema: output,
         async *open(ctx) {
           const signal = ctx.signal ?? undefined;
           signal?.throwIfAborted();
-          const rows = read({ columns, where, limit: limit ?? undefined, signal });
+          if (limit === 0) { return; }
+          const rows = read(columns, predicates, limit ?? undefined, signal);
           const batchSize = Math.min(ctx.batchSize, limit ?? Infinity, 4096);
           const buffer: Record<string, unknown>[] = [];
           const batch = () => new RecordBatch(output, output.fields.map(f =>
             vector(f.type, buffer.map(row => row[f.name]), format)), buffer.length);
+          let remaining = limit ?? Infinity;
           for await (const row of rows) {
+            signal?.throwIfAborted();
             buffer.push(row);
+            if (--remaining === 0) { break; }
             if (buffer.length === batchSize) {
               yield batch();
               buffer.length = 0;
