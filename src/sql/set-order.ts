@@ -1,4 +1,4 @@
-import { fold, numberExpr, type Query } from './sql.js';
+import { fold, numberExpr, type Query } from '../sql.js';
 
 // A set exposes the left labels, but DuckDB also resolves ORDER BY against
 // projections from later branches. Keep the direction and null placement.

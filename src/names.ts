@@ -1,6 +1,6 @@
 import type { Statement } from 'datafusion-typescript/engine';
 import type { SessionContext } from 'datafusion-typescript';
-import { selectedFields } from './wildcard.js';
+import { selectedFields } from './sql/wildcard.js';
 import { keyOf, parts, type Entries } from './catalog.js';
 import { fold, ident, nameOf, transform, type Expr, type Ident, type Query, type Select } from './sql.js';
 

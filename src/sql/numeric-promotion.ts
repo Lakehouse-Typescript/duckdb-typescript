@@ -1,7 +1,7 @@
 import { DataType as D } from 'datafusion-typescript';
 import { isDecimal } from 'datafusion-typescript/arrow';
 import { DFSchema, exprs, nodes, plans, type LogicalExpr as Expression, type LogicalPlan } from 'datafusion-typescript/engine';
-import { cast, nameOf, type Expr } from './sql.js';
+import { cast, nameOf, type Expr } from '../sql.js';
 
 function numericKind(expr: Expr): 'DECIMAL' | 'DOUBLE' | 'FLOAT' | undefined {
   while (expr.k === 'nested' || (expr.k === 'unary' && (expr.op === '+' || expr.op === '-'))) expr = expr.expr;

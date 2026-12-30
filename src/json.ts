@@ -1,4 +1,4 @@
-import { chunks, codecFor } from './file-list.js';
+import { chunks, codecFor } from './files/file-list.js';
 import { DataType, type AnyFrame, type FileCompression, type FileStore, type SessionContext } from 'datafusion-typescript';
 import { ListingTable } from 'datafusion-typescript/engine';
 import { decompress } from 'datafusion-typescript/files';

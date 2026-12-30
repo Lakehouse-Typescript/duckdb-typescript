@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { DataType, Field, RecordBatch, Schema, Vector } from 'datafusion-typescript';
 import { concatBatches } from 'datafusion-typescript/arrow';
 import { MemTable } from 'datafusion-typescript/engine';
-import { copyTable, keyIndex, keysFor, type UniqueValue } from './catalog.js';
-import { DuckDBError } from './errors.js';
-import { fold, tokens, type Ident, type Of } from './sql.js';
+import { copyTable, keyIndex, keysFor, type UniqueValue } from '../catalog.js';
+import { DuckDBError } from '../errors.js';
+import { fold, tokens, type Ident, type Of } from '../sql.js';
 
 export type Conflict = 'ignore' | 'replace' | { target: string[] };
 interface BoundConflict { replace: boolean; constraints: MemTable['constraints'] }

@@ -3,13 +3,13 @@ import { realpath, rename, rm } from 'node:fs/promises';
 import { basename, dirname, extname, join } from 'node:path';
 import type { AnyFrame, FileCompression, Parameters, ParquetWriteOptions, SessionContext } from 'datafusion-typescript';
 import type { Statement } from 'datafusion-typescript/engine';
-import { scanJson } from './json.js';
+import { scanJson } from '../json.js';
 import { scanCsv } from './csv.js';
 import { fileLocation } from './file-list.js';
 import { scanParquet } from './parquet.js';
 import { lakeTable } from './lakehouse.js';
-import { DuckDBError } from './errors.js';
-import { ident, nameOf, str, tokens, transform, type Expr, type Relation } from './sql.js';
+import { DuckDBError } from '../errors.js';
+import { ident, nameOf, str, tokens, transform, type Expr, type Relation } from '../sql.js';
 
 type Options = Map<string, string>;
 const readers = new Map(Object.entries({

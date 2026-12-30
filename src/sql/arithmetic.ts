@@ -2,7 +2,7 @@ import { DataType as D, Field, type SessionContext } from 'datafusion-typescript
 import { arith, cast, isDecimal, isFloat, isInteger, isString, Scalar, typeEquals } from 'datafusion-typescript/arrow';
 import { DFSchema, exprs, nodes, plans, signature,
   type LogicalExpr, type LogicalPlan, type ScalarFunction } from 'datafusion-typescript/engine';
-import { checkedCast, wideInteger } from './hugeint.js';
+import { checkedCast, wideInteger } from '../hugeint.js';
 
 const huge = D.Decimal256(39, 0);
 const width = (type: D) => Number(type.kind.replace(/^U?Int/, ''));

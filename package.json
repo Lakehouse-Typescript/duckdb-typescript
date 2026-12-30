@@ -29,7 +29,10 @@
     "test": "npm run build && node --test test/*.test.mjs",
     "test:package": "npm run build && node scripts/verify-package.mjs",
     "test:reference": "npm run build && node scripts/reference.mjs",
-    "prepack": "node scripts/clean.mjs && npm run build"
+    "prepack": "node scripts/clean.mjs && npm run build",
+    "lint": "node scripts/lint.mjs",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix"
   },
   "dependencies": {
     "datafusion-typescript": ">=0.1.0"
@@ -46,6 +49,7 @@
     "iceberg-typescript": ">=0.10.0",
     "delta-typescript": ">=0.5.0",
     "@types/node": ">=22",
+    "oxlint": ">=1.95.0",
     "typescript": ">=5.9"
   }
 }

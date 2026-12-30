@@ -3,7 +3,7 @@ import { vectorOf } from 'datafusion-typescript/arrow';
 import { StreamingTableExec, type LogicalExpr, type TableProvider } from 'datafusion-typescript/engine';
 import type { DeltaType } from 'delta-typescript';
 import type { DeepReadonly, IcebergType } from 'iceberg-typescript';
-import { DuckDBError } from './errors.js';
+import { DuckDBError } from '../errors.js';
 
 type Format = 'iceberg' | 'delta';
 type Type = DeepReadonly<IcebergType> | DeltaType;

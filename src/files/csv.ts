@@ -2,9 +2,9 @@ import { DataType as D, Field, Schema, col, lit, type AnyFrame, type CsvReadOpti
   type SessionContext } from 'datafusion-typescript';
 import { decompress, inferCsvSchema, readCsv } from 'datafusion-typescript/files';
 import { typeEquals } from 'datafusion-typescript/arrow';
-import { DuckDBError } from './errors.js';
+import { DuckDBError } from '../errors.js';
 import { chunks, combineFiles, listInputs, type FileInput } from './file-list.js';
-import { fold } from './sql.js';
+import { fold } from '../sql.js';
 
 // Resolve the common type before decoding. Converting an integer back to
 // text after a union would lose the spelling of codes such as 00042.

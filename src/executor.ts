@@ -4,20 +4,20 @@ import { Engine, MemTable, MemorySchema, nodes, plans, TableRef, type LogicalPla
 import type { StoreRegistration } from './stores.js';
 import { checkWrite, copyTable, keyOf, newTable, parts, rowCount, schemaOf, tableKey, validate,
   type Catalog, type Entries, type Entry, type Table, type WriteDelta } from './catalog.js';
-import { promoteDoubles } from './numeric-promotion.js';
+import { promoteDoubles } from './sql/numeric-promotion.js';
 import { adapt } from './dialect.js';
-import { checkedArithmetic } from './arithmetic.js';
-import { parseStars } from './wildcard.js';
-import { columnSyntax } from './columns.js';
+import { checkedArithmetic } from './sql/arithmetic.js';
+import { parseStars } from './sql/wildcard.js';
+import { columnSyntax } from './sql/columns.js';
 import { expandMacros, extractChecks, parseMacro, type Check, type MacroStatement } from './definitions.js';
 import { defaultText, metadata } from './metadata.js';
 import { Names, ObjectNames } from './names.js';
 import { DuckDBError } from './errors.js';
-import { parseCopy, resolveFiles, writeFile, type Copy } from './files.js';
+import { parseCopy, resolveFiles, writeFile, type Copy } from './files/files.js';
 import { installFunctions } from './functions.js';
 import { wideInteger } from './hugeint.js';
-import { bindConflict, conflictTarget, indexed, insert, modify, updatedColumns, type Conflict, type Mutation } from './mutations.js';
-import { parseReshape, pivotSource, reshapeSQL, type Reshape } from './reshape.js';
+import { bindConflict, conflictTarget, indexed, insert, modify, updatedColumns, type Conflict, type Mutation } from './sql/mutations.js';
+import { parseReshape, pivotSource, reshapeSQL, type Reshape } from './sql/reshape.js';
 import { changed, columnsOf, empty, QueryResult, rowsOf, sqlType, type ResultOptions } from './result.js';
 import { bind, cast, edit, fold, ident, nameOf, normalizeSQL, tokens, transform, type Of, type Expr, type Ident } from './sql.js';
 

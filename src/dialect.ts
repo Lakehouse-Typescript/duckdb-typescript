@@ -1,13 +1,13 @@
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
 import type { Statement } from 'datafusion-typescript/engine';
-import { asofJoins } from './asof.js';
-import { numericRows } from './numeric-promotion.js';
-import { setOrder } from './set-order.js';
+import { asofJoins } from './sql/asof.js';
+import { numericRows } from './sql/numeric-promotion.js';
+import { setOrder } from './sql/set-order.js';
 import type { Query } from './sql.js';
-import { expandStars } from './wildcard.js';
-import { expandColumns } from './columns.js';
-import { joinKeys } from './join-keys.js';
+import { expandStars } from './sql/wildcard.js';
+import { expandColumns } from './sql/columns.js';
+import { joinKeys } from './sql/join-keys.js';
 import { DuckDBError } from './errors.js';
 import type { Names } from './names.js';
 import { cast, fold, ident, integerAliases, nameOf, numberExpr, str, stringExpr, transform,

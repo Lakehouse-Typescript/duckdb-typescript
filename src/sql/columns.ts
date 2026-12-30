@@ -1,7 +1,7 @@
 import { renames } from './wildcard.js';
-import type { Names } from './names.js';
-import { DuckDBError } from './errors.js';
-import { edit, fold, ident, nameOf, str, tokens, transform, type Call, type Edit, type Expr, type Select } from './sql.js';
+import type { Names } from '../names.js';
+import { DuckDBError } from '../errors.js';
+import { edit, fold, ident, nameOf, str, tokens, transform, type Call, type Edit, type Expr, type Select } from '../sql.js';
 
 // The parser drops wildcard modifiers inside a function call. Keep the
 // names as string literals so binding can match them to the current schema.

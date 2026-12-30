@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { Engine, Statement } from 'datafusion-typescript/engine';
-import { DuckDBError } from './errors.js';
-import type { Names } from './names.js';
+import { DuckDBError } from '../errors.js';
+import type { Names } from '../names.js';
 import { edit, fold, ident, nameOf, quote, tokens, transform,
-  type Edit, type Expr, type Ident, type Select, type Token } from './sql.js';
+  type Edit, type Expr, type Ident, type Select, type Token } from '../sql.js';
 
 type Item = Select['items'][number];
 type Star = Exclude<Item, { k: 'expr' }>;

@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { DataType, udf, type DataFrame, type SessionContext } from 'datafusion-typescript';
 import { isDecimal } from 'datafusion-typescript/arrow';
 import { Parser, type Statement } from 'datafusion-typescript/engine';
-import { DuckDBError } from './errors.js';
-import { fold, quote, str, stringExpr, tokens, transform, type Expr, type Token } from './sql.js';
+import { DuckDBError } from '../errors.js';
+import { fold, quote, str, stringExpr, tokens, transform, type Expr, type Token } from '../sql.js';
 
 interface PivotEntry { expr: Expr; alias?: string }
 interface PivotValue { value: string | null; alias?: string }

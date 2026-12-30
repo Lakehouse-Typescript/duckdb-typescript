@@ -4,7 +4,7 @@ import { extname } from 'node:path/posix';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DataType, type AnyFrame, type FileCompression, type FileStore, type SessionContext } from 'datafusion-typescript';
 import { ListingTable } from 'datafusion-typescript/engine';
-import { DuckDBError } from './errors.js';
+import { DuckDBError } from '../errors.js';
 
 const codecs = new Map<string, FileCompression>([
   ['gz', 'gzip'], ['zst', 'zstd'], ['zstd', 'zstd'], ['bz2', 'bzip2'], ['xz', 'xz'],

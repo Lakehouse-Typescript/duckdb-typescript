@@ -1,9 +1,9 @@
 import { DataType, Field, col, columnUdf, lit, type AnyFrame, type Expr, type SessionContext } from 'datafusion-typescript';
 import { Vector, castVector, isList, typeEquals } from 'datafusion-typescript/arrow';
 import { DFSchema, nodes } from 'datafusion-typescript/engine';
-import { DuckDBError } from './errors.js';
+import { DuckDBError } from '../errors.js';
 import { combineFiles, listInputs } from './file-list.js';
-import { fold } from './sql.js';
+import { fold } from '../sql.js';
 
 function nested(type: DataType): boolean {
   return type.kind === 'Struct' || isList(type) || type.kind === 'Map';

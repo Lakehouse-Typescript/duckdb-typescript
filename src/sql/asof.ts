@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { Parser } from 'datafusion-typescript/engine';
-import { DuckDBError } from './errors.js';
-import type { Names } from './names.js';
-import { ident, type Expr, type Ident, type Of, type Select } from './sql.js';
+import { DuckDBError } from '../errors.js';
+import type { Names } from '../names.js';
+import { ident, type Expr, type Ident, type Of, type Select } from '../sql.js';
 
 type Factor = Select['from'][number]['relation'];
 type Join = Select['from'][number]['joins'][number];
