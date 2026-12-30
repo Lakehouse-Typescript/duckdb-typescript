@@ -2,7 +2,7 @@
 
 Query JavaScript objects and Parquet, CSV, JSON or Arrow data with DuckDB-style SQL. Run a query from the Node.js API or the SQL shell. This independent TypeScript implementation uses [DataFusion](https://www.npmjs.com/package/datafusion-typescript) for query planning and columnar execution.
 
-Node.js 22.18+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/duckdb-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/duckdb-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.18+ · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/duckdb-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/duckdb-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -50,5 +50,11 @@ try {
 Change `minimum` to `14` and run the file again. Only the larger Oslo order qualifies, so Oslo’s total drops to `14` and Paris stays at `21`. The SQL template binds `minimum` as a query parameter.
 
 Read `report.columns` to inspect column names, types and nullability. To use the package in another project, install the archive produced by `npm pack`.
+
+## Command line
+
+After `npm run build`, use `node dist/cli.js --help` for options or `node dist/cli.js --version` to check the version. The installed command is `duckdb-ts`.
+
+Try `node dist/cli.js -json -c "SELECT count(*) AS rows_seen FROM range(10)"`. Compare the count of `10` with the sum of `45` above. To keep the column names when moving the result into a DataFrame, follow the [query example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/independent-packages.md#keep-query-columns).
 
 [Iceberg and Delta Lake](GUIDE.md#query-iceberg-and-delta-lake) · [SQL guide](GUIDE.md) · [Arrow exchange](GUIDE.md#exchange-arrow-data) · [Examples](examples) · [Development](GUIDE.md#development)
