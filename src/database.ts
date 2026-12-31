@@ -394,20 +394,25 @@ export class Connection implements AsyncDisposable {
   }
   async append<T extends object>(name: string, rows: readonly T[]): Promise<number> {
     const scoped = this.scope.getStore();
-    if (scoped) return scoped.append(name, rows);
-    if (!rows.length) { this.checkOpen(); return 0; }
-    const ref = TableRef.parse(name), fields = Object.keys(rows[0]);
-    if (!fields.length) throw new DuckDBError('PARAMETER', 'Expected named columns');
-    for (const row of rows) {
-      if (Object.keys(row).length !== fields.length || fields.some(k => !Object.hasOwn(row, k)))
-        throw new DuckDBError('PARAMETER', 'Every row must have the same columns');
-    }
-    // One columnar scan keeps SQL planning independent of the number of appended rows.
-    const input = '__append_' + randomUUID().replaceAll('-', '');
-    const sql = `INSERT INTO ${ref.quoted()} (${fields.map(quote).join(',')}) SELECT * FROM ${input}`;
-    return this.enqueue(async signal => (await this.statement(sql, [], signal, undefined, executor => {
-      executor.ctx.register(input, executor.ctx.fromRows(rows));
-    })).rowsChanged);
+    if (scoped) { return scoped.append(name, rows); }
+    // Validate in queue order so a bad batch aborts the same transaction as a failed INSERT.
+    return this.enqueue(async signal => {
+      if (!rows.length) { return 0; }
+      const ref = TableRef.parse(name), fields = Object.keys(rows[0]);
+      if (!fields.length) { throw new DuckDBError('PARAMETER', 'Expected named columns'); }
+      for (const row of rows) {
+        if (Object.keys(row).length !== fields.length || fields.some(k => !Object.hasOwn(row, k))) {
+          throw new DuckDBError('PARAMETER', 'Every row must have the same columns');
+        }
+      }
+      // One columnar scan keeps SQL planning independent of the number of appended rows.
+      const input = '__append_' + randomUUID().replaceAll('-', '');
+      const sql = `INSERT INTO ${ref.quoted()} (${fields.map(quote).join(',')}) SELECT * FROM ${input}`;
+      const result = await this.statement(sql, [], signal, undefined, executor => {
+        executor.ctx.register(input, executor.ctx.fromRows(rows));
+      });
+      return result.rowsChanged;
+    });
   }
 
   // A callback cannot wait for its own queue, even indirectly through database shutdown.

@@ -137,6 +137,34 @@ test('a caught bind failure still rolls back the callback and leaves its keys av
   assert.deepEqual(await db.all('FROM ledger'), [{ id: 1 }]);
 });
 
+test('caught append validation errors roll back the entire import and allow retry', async t => {
+  const db = await open(), reader = db.connect();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE ledger(id INT PRIMARY KEY, amount INT DEFAULT 5)');
+  for (const rows of [[{}], [{ id: 2 }, { amount: 3 }]]) {
+    await assert.rejects(db.transaction(async tx => {
+      await tx.append('ledger', [{ id: 1 }]);
+      await assert.rejects(db.append('ledger', rows), { code: 'PARAMETER' });
+    }), { code: 'TRANSACTION' });
+    assert.deepEqual(await reader.all('FROM ledger'), []);
+  }
+  await db.transaction(tx => tx.append('ledger', [{ id: 1 }]));
+  assert.deepEqual(await reader.all('FROM ledger'), [{ id: 1, amount: 5 }]);
+});
+
+test('append validation aborts the transaction at its position in the queue', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE ledger(id INT PRIMARY KEY)');
+  await Promise.all([
+    db.exec('BEGIN; INSERT INTO ledger VALUES (1)'),
+    assert.rejects(db.append('ledger', [{ id: 2 }, {}]), { code: 'PARAMETER' }),
+    assert.rejects(db.exec('COMMIT'), { code: 'TRANSACTION' }),
+  ]);
+  assert.equal(db.inTransaction, false);
+  assert.deepEqual(await db.all('FROM ledger'), []);
+});
+
 test('a queued COMMIT cannot publish a callback that throws', async t => {
   const db = await open();
   t.after(() => db.close());

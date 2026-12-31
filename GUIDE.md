@@ -259,7 +259,7 @@ try {
 
 Individual statements in a script commit as they succeed. Use `BEGIN`, `COMMIT` and `ROLLBACK` for explicit transaction control. Writers on separate tables can commit independently. Two overlapping transactions writing the same table produce a `DuckDBError` with code `CONFLICT` for the later commit. Retry the complete transaction against a fresh snapshot. File exports take effect separately from catalog transactions.
 
-After a SQL error, use `ROLLBACK` and begin a fresh transaction to retry the complete operation. A `COMMIT` on an aborted transaction rolls it back and reports `TRANSACTION`. In a callback, await each operation before returning. A query error rolls back the callback's writes even when the callback catches the error.
+After a SQL error or a failed `append()`, use `ROLLBACK` and begin a fresh transaction to retry the complete operation. This includes batches with missing or mismatched column names. A `COMMIT` on an aborted transaction rolls it back and reports `TRANSACTION`. In a callback, await each operation before returning. A query or append error rolls back the callback's writes even when the callback catches the error.
 
 ### Replay a batch
 
