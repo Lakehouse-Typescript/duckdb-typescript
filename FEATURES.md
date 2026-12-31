@@ -113,6 +113,11 @@ Typed literals such as `INTEGER '1e2'` and `UINT8 '0xFF'` also work.
 
 Integer sums use a widened accumulator. The Arrow representation for `HUGEINT` is a scale-zero Decimal256 with at least 39 digits. The row API converts those values to integers, including within lists and structs.
 
+For integer inputs, `//` and `divide(a, b)` truncate toward zero. The remainder
+from `%` has the sign of the dividend. These operations preserve `HUGEINT`
+results, including integer sums. For example, `SELECT sum(i) // 2, sum(i) / 2
+FROM range(6) t(i)` returns `7` and `7.5`.
+
 `HUGEINT` stores signed 128-bit values from −2¹²⁷ through 2¹²⁷ − 1. Table writes check the range before publishing the batch, so a failed write keeps the previous rows intact. Use `TRY_CAST(raw_id AS HUGEINT)` to turn out-of-range input into `NULL` while keeping valid IDs.
 
 ## Catalog and writes

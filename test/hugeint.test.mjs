@@ -9,6 +9,37 @@ import { DataType, Field, RecordBatch, Schema, open } from 'duckdb-typescript';
 const min = -(1n << 127n), max = -min - 1n;
 const overflow = { code: 'EXECUTION', message: /HUGEINT/ };
 
+test('HUGEINT division and remainder preserve signed integers and nulls', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE inputs(id INT, a HUGEINT, b BIGINT)');
+  await db.append('inputs', [
+    { id: 1, a: max, b: 3 }, { id: 2, a: min, b: -3 }, { id: 3, a: -7n, b: 2 },
+    { id: 4, a: 7n, b: -2 }, { id: 5, a: null, b: 0 }, { id: 6, a: 1n, b: null },
+  ]);
+  const result = await db.query('SELECT a // b AS q, a % b AS r FROM inputs ORDER BY id');
+  assert.deepEqual(result.columnTypes(), ['HUGEINT', 'HUGEINT']);
+  assert.deepEqual(result.getRowsJS(), [
+    [max / 3n, 1], [min / -3n, -2], [-3, -1], [-3, 1], [null, null], [null, null],
+  ]);
+  const missing = await db.query('SELECT 7::HUGEINT // NULL AS q, NULL % 7::HUGEINT AS r');
+  assert.deepEqual(missing.columnTypes(), ['HUGEINT', 'HUGEINT']);
+  assert.deepEqual(missing.getRowsJS(), [[null, null]]);
+});
+
+test('HUGEINT division checks overflow before storing a quotient', async t => {
+  const db = await open();
+  t.after(() => db.close());
+  await db.exec('CREATE TABLE t(n HUGEINT)');
+  await db.append('t', [{ n: 7n }, { n: min }]);
+  await assert.rejects(db.exec('UPDATE t SET n = n // -1'), overflow);
+  assert.deepEqual(await db.all('FROM t ORDER BY n'), [{ n: min }, { n: 7 }]);
+  assert.deepEqual(await db.get('SELECT n % -1 AS r FROM t WHERE n < 0'), { r: 0 });
+  for (const op of ['//', '%']) {
+    await assert.rejects(db.get('SELECT 7::HUGEINT ' + op + ' 0'), { code: 'EXECUTION', message: /zero/i });
+  }
+});
+
 test('HUGEINT casts check the signed range before another expression consumes the result', async t => {
   const db = await open();
   t.after(() => db.close());

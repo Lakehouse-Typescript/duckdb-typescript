@@ -13,6 +13,7 @@ export const overflowCases = [
   'SELECT 0::UINTEGER - 1',
   "SELECT '18446744073709551615'::UBIGINT + 1",
   "SELECT '170141183460469231731687303715884105727'::HUGEINT + 1",
+  "SELECT '-170141183460469231731687303715884105728'::HUGEINT // -1",
   "SELECT -x FROM (VALUES ('-170141183460469231731687303715884105728'::HUGEINT)) t(x)",
 ];
 
@@ -123,6 +124,11 @@ export const cases = [
   ["SELECT '[1,2]'::JSON ->> 0 AS val", [['1']]],
   ['SELECT 42 AS answer', [[42]]],
   ['SELECT 7/2 AS ratio, -7//2 AS quotient, 2^3 AS power, 7%3 AS m', [[3.5, -3, 8, 1]]],
+  ['SELECT sum(i) // 2, divide(sum(i), 2), sum(i) % 2, sum(i) / 2 FROM range(6) t(i)', [[7, 7, 1, 7.5]]],
+  ['SELECT (7::HUGEINT // 2) * 2, -7::HUGEINT % 2, 3::UBIGINT // (-2)::BIGINT', [[6, -1, -1]]],
+  ["SELECT '170141183460469231731687303715884105727'::HUGEINT // 3", [[56713727820156410577229101238628035242n]]],
+  [`SELECT x // 2, y % 2, z::VARCHAR FROM (VALUES (7::HUGEINT // 2, 8::HUGEINT % 3, 1.5),
+    (NULL, NULL, 2.5)) t(x,y,z) ORDER BY z`, [[1, 0, '1.5'], [null, null, '2.5']]],
   ['SELECT 2 ** 4 AS power, 2+3*4 AS total', [[16, 14]]],
   ['SELECT 4::INT AS i, true AS b, NULL AS n', [[4, true, null]]],
   ["SELECT try_cast('bad' AS INT) AS i, cast('24' AS INT) AS j", [[null, 24]]],
