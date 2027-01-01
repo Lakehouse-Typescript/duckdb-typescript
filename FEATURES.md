@@ -118,7 +118,7 @@ from `%` has the sign of the dividend. These operations preserve `HUGEINT`
 results, including integer sums. For example, `SELECT sum(i) // 2, sum(i) / 2
 FROM range(6) t(i)` returns `7` and `7.5`.
 
-`HUGEINT` stores signed 128-bit values from −2¹²⁷ through 2¹²⁷ − 1. Table writes check the range before publishing the batch, so a failed write keeps the previous rows intact. Use `TRY_CAST(raw_id AS HUGEINT)` to turn out-of-range input into `NULL` while keeping valid IDs.
+`HUGEINT` stores signed 128-bit values from −2¹²⁷ through 2¹²⁷ − 1. Table writes check the range before publishing a batch. Previous rows stay intact until the check passes. Use `TRY_CAST(raw_id AS HUGEINT)` to turn out-of-range input into `NULL` while keeping valid IDs.
 
 ## Catalog and writes
 
