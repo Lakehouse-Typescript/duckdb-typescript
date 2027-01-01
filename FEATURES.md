@@ -1,5 +1,9 @@
 # SQL and compatibility
 
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Guide](GUIDE.md)
+
+[Queries](#queries) · [Catalog and writes](#catalog-and-writes) · [Files and storage](#files-and-storage) · [Compatibility checks](#compatibility-checks)
+
 DuckDB TypeScript targets embedded analytics on Node.js. This guide describes the implemented subset and the boundaries of the reference checks.
 
 ## Queries

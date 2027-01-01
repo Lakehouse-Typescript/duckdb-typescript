@@ -1,6 +1,8 @@
 # DuckDB SQL, file formats and transactions
 
-[Quick start](README.md) · [Files](#files) · [Transactions](#transactions) · [SQL shell](#shell) · [Development](#development)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
+
+[Files](#files) · [Transactions](#transactions) · [SQL shell](#shell) · [Development](#development)
 
 Use the [orders example](README.md#quick-start) for the prepared statement and Arrow snippets below.
 
@@ -300,6 +302,14 @@ shared with readers. Use `ORDER BY` for a specific result order.
 | `memoryLimit` | The planner uses available memory | A query memory budget such as `'256M'` |
 | `externalAccess` | `true` | `false` disables SQL file scans and exports |
 | `readOnly` | `false` | `true` keeps permanent data read-only |
+
+DuckDB's plain `TIMESTAMP` now uses microseconds (six fractional digits).
+For queries that relied on nine digits, use `TIMESTAMP_NS` at ingestion and
+set `dates: 'string'` when reading rows in JavaScript. For example,
+`SELECT TIMESTAMP_NS '2001-01-01 01:02:03.123456789' AS event_time` returns
+`2001-01-01T01:02:03.123456789` as text with that option. Arrow results
+retain the timestamp unit. Cast to `TIMESTAMP_S` or `TIMESTAMP_MS` to round
+to whole seconds or milliseconds, with ties rounded away from the Unix epoch.
 
 Pass options as the second argument to `DuckDB.open(':memory:', options)`. Lists become arrays, structs become objects, maps become `Map` values and blobs become `Uint8Array` values. `JSON.stringify(result)` converts bigint to decimal text, binary to base64 and dates to ISO text. Duplicate result names receive suffixes such as `:1`.
 

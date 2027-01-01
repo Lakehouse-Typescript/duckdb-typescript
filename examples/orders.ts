@@ -1,3 +1,5 @@
+// Run `npm run demo` from the repository root.
+
 import { DuckDB } from 'duckdb-typescript';
 
 const db = await DuckDB.open();

@@ -22,7 +22,10 @@ export function sqlType(type: DataType): string {
   switch (type.kind) {
     case 'Decimal32': case 'Decimal64': case 'Decimal128': case 'Decimal256':
       return `DECIMAL(${type.precision},${type.scale})`;
-    case 'Timestamp': return type.tz ? 'TIMESTAMP WITH TIME ZONE' : 'TIMESTAMP';
+    case 'Timestamp':
+      if (type.tz) return 'TIMESTAMP WITH TIME ZONE';
+      return { Second: 'TIMESTAMP_S', Millisecond: 'TIMESTAMP_MS',
+        Microsecond: 'TIMESTAMP', Nanosecond: 'TIMESTAMP_NS' }[type.unit];
     case 'List': case 'ListView': case 'LargeList': case 'LargeListView': return sqlType(type.item.type) + '[]';
     case 'FixedSizeList': return `${sqlType(type.item.type)}[${type.size}]`;
     case 'Struct': return 'STRUCT(' + type.fields.map(f => f.name + ' ' + sqlType(f.type)).join(', ') + ')';

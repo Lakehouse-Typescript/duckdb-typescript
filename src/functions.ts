@@ -342,6 +342,19 @@ export function installFunctions(ctx: SessionContext) {
     sig.coercible(signature.exactly(native.Date)), sig.coercible(signature.exactly('Timestamp')),
     sig.coercible(signature.exactly('Time')), sig.coercible(signature.exactly('Interval')))),
     returnType: () => D.Float64, invoke: ([arg]) => epoch(arg) });
+  for (const [name, unit, width] of [
+    ['__duck_timestamp_s', 'Second', 1_000_000n],
+    ['__duck_timestamp_ms', 'Millisecond', 1_000n],
+  ] as const) {
+    const type = D.Timestamp(unit);
+    const half = width / 2n;
+    registry.add({ name, signature: unary, returnType: () => type,
+      invoke: ([arg]) => mapValues(arg, type, value => {
+        // DuckDB rounds ties away from the epoch. Keep the arithmetic exact for distant dates.
+        const micros = BigInt(value as bigint);
+        return (micros + (micros < 0n ? -half : half)) / width;
+      }) });
+  }
   registry.add({ name: 'typeof', signature: unary, returnType: () => D.Utf8,
     invoke: ([arg]) => Scalar.utf8(arg.type.kind === 'Null' ? '"NULL"' : sqlType(arg.type)) });
   for (const tolerant of [false, true]) {

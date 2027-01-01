@@ -33,6 +33,8 @@ function headerNames(fields: readonly Field[], header: boolean) {
       name += '_' + n;
     }
     seen.set(fold(name), 0);
+    // DuckDB infers TIMESTAMP regardless of the fractional digits in the sample.
+    if (field.type.kind === 'Timestamp') field = field.withType(D.Timestamp('Microsecond', field.type.tz));
     return field.withName(name);
   });
 }

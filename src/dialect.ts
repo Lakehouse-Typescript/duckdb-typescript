@@ -364,11 +364,20 @@ export function adapt(statement: Statement, names: Names): Statement {
     if ((node.k === 'plain' || node.k === 'custom') && Array.isArray(node.args) && !node.args.length) {
       const raw = typeof node.name === 'string' ? node.name :
         Array.isArray(node.name) && node.name.length === 1 ? nameOf(node.name[0]).toUpperCase() : '';
+      if (raw === 'TIMESTAMP_S' || raw === 'TIMESTAMP_MS' || raw === 'TIMESTAMP_NS') {
+        const precision = raw === 'TIMESTAMP_S' ? 0 : raw === 'TIMESTAMP_MS' ? 3 : 9;
+        return { k: 'plain', name: 'TIMESTAMP', args: [precision], unsigned: false, tz: 'none' };
+      }
       const name = integerAliases.get(raw) ?? raw;
       if (name === 'HUGEINT') hasHugeInt = true;
       if (name === 'UINTEGER' || name !== raw) return {
         k: 'plain', name: name === 'UINTEGER' ? 'INTEGER' : name, args: [], unsigned: name === 'UINTEGER', tz: 'none',
       };
+    }
+    if (node.k === 'plain' && node.name === 'TIMESTAMP' && Array.isArray(node.args) && node.args.length <= 1) {
+      const precision = node.args[0] ?? 6;
+      if (Number.isInteger(precision) && precision >= 0 && precision <= 9)
+        return { ...node, args: [Math.ceil(precision / 3) * 3] };
     }
     if (node.k === 'plain' && (node.name === 'DECIMAL' || node.name === 'NUMERIC') && Array.isArray(node.args) && !node.args.length)
       return { ...node, args: [18, 3] };
@@ -378,6 +387,11 @@ export function adapt(statement: Statement, names: Names): Statement {
     }
     if (node.k === 'cast') {
       const e = node as unknown as Extract<Expr, { k: 'cast' }>;
+      // Parse text at DuckDB's default precision before rounding to seconds or milliseconds.
+      if (e.type.k === 'plain' && e.type.name === 'TIMESTAMP' && Number(e.type.args[0]) < 6) {
+        const micros = { ...e, type: { ...e.type, args: [6] } };
+        return call(e.type.args[0] === 0 ? '__duck_timestamp_s' : '__duck_timestamp_ms', [micros]);
+      }
       const tolerant = e.kind === 'TRY_CAST' || e.kind === 'SAFE_CAST';
       const integerInput = (kind: string) => call('__duck_' + (tolerant ? 'try_' : '') + kind + '_input', [e.expr]);
       if (containsHugeInt(e.type)) {

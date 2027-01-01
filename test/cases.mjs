@@ -221,6 +221,10 @@ export const cases = [
   ["SELECT 'DuckDB' ILIKE 'duck%' AS ok, regexp_matches('abc123', '[0-9]+') AS hit", [[true,true]]],
   ["SELECT concat_ws('-', 'a', NULL, 'b') AS c, substr('abcdef',2,3) AS s", [['a-b','bcd']]],
   ["SELECT year(DATE '2024-02-29') AS y, month(DATE '2024-02-29') AS m, day(DATE '2024-02-29') AS d", [[2024,2,29]]],
+  [`SELECT epoch(v::TIMESTAMP_S), epoch(v::TIMESTAMP_MS), epoch(v::TIMESTAMP)
+    FROM (VALUES ('1969-12-31 23:59:59.499500'), ('1969-12-31 23:59:59.500001'),
+      ('1970-01-01 00:00:00.499999'), ('1970-01-01 00:00:00.500500')) t(v) ORDER BY v`,
+    [[-1,-0.501,-0.5005],[0,-0.5,-0.499999],[0,0.5,0.499999],[1,0.501,0.5005]]],
   [`SELECT epoch(ts), typeof(epoch(ts)) FROM (VALUES (TIMESTAMP '1970-01-01 00:00:01.50'),
     (TIMESTAMP '1969-12-31 23:59:59.75'), (TIMESTAMP '2026-03-01 00:00:00.123456'), (NULL)) t(ts) ORDER BY ts`,
     [[-0.25,'DOUBLE'],[1.5,'DOUBLE'],[1772323200.123456,'DOUBLE'],[null,'DOUBLE']]],

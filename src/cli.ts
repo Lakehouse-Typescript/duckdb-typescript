@@ -16,8 +16,8 @@ const help = `Usage: ${cliName} [database.dtsdb] [options]
   -json, -csv, -list, -table   Choose output format.
   -header, -noheader           Show or hide column names.
   -readonly          Open an existing snapshot for reading.
-  -h, --help         Show help.
-  -v, --version      Print the package version.
+  -h, --help         Show this help.
+  -v, --version      Print the installed version.
 
 Use an interactive terminal for the shell, or pipe SQL through standard input.
 With no database path, the session runs in memory.

@@ -190,3 +190,13 @@ test('CSV schema sampling overlaps reads, closes the group and reports errors in
   assert.deepEqual(opened, new Set(files.slice(0, 4).map(file => file.path)));
   assert.deepEqual(closed, opened);
 });
+
+test('CSV timestamps use microseconds across fractional precisions', async t => {
+  const { db, save } = await fixture(t);
+  const input = await save('ticks.csv', 't\n2024-01-01 12:34:56.789\n2024-01-01 12:34:56.123456789\n');
+  const result = await db.query('SELECT typeof(t) AS unit, epoch(t) AS seconds FROM read_csv(?) ORDER BY t', [input]);
+  assert.deepEqual(result.rows, [
+    { unit: 'TIMESTAMP', seconds: 1704112496.123456 },
+    { unit: 'TIMESTAMP', seconds: 1704112496.789 },
+  ]);
+});

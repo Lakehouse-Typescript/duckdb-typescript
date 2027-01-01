@@ -357,3 +357,44 @@ test('streaming rows and batches, cancellation and shutdown', async () => {
   await assert.rejects(statement.run(), { code: 'CLOSED' });
   await assert.rejects(c.all('SELECT 1'), { code: 'CLOSED' });
 });
+
+test('DuckDB timestamp names survive Arrow registration, DESCRIBE and typeof', async t => {
+  const db = await open(':memory:', { dates: 'string' });
+  t.after(() => db.close());
+  const types = ['TIMESTAMP_S', 'TIMESTAMP_MS', 'TIMESTAMP', 'TIMESTAMP_NS'];
+  const sql = 'SELECT ' + types.map((type, i) =>
+    "CAST('1969-12-31 23:59:59.999999999' AS " + type + ') AS t' + i).join(', ');
+  const result = await db.query(sql);
+  assert.deepEqual(result.columnTypes(), types);
+  assert.deepEqual(await db.get("SELECT TIMESTAMP_NS '2001-01-01 01:02:03.123456789' AS n"),
+    { n: '2001-01-01T01:02:03.123456789' });
+  assert.deepEqual(result.rows, [{
+    t0: '1970-01-01T00:00:00', t1: '1970-01-01T00:00:00',
+    t2: '1969-12-31T23:59:59.999999', t3: '1969-12-31T23:59:59.999999999',
+  }]);
+  await db.registerArrow('events', await db.toArrow(sql));
+  assert.deepEqual((await db.all('DESCRIBE events')).map(x => x.column_type), types);
+  assert.deepEqual(await db.get('SELECT typeof(t0) a, typeof(t1) b, typeof(t2) c, typeof(t3) d FROM events'),
+    { a: types[0], b: types[1], c: types[2], d: types[3] });
+  assert.deepEqual((await db.query('SELECT NULL::TIMESTAMP(0), NULL::TIMESTAMP(1), NULL::TIMESTAMP(4), NULL::TIMESTAMP(8)')).columnTypes(), types);
+});
+
+test('DuckDB casts text columns through microseconds before reducing precision', async t => {
+  const db = await open(':memory:', { dates: 'string' });
+  t.after(() => db.close());
+  const sql = `SELECT TRY_CAST(v AS TIMESTAMP_S) AS s, TRY_CAST(v AS TIMESTAMP_MS) AS ms
+    FROM (VALUES (1, '1969-12-31 23:59:59.999999999'), (2, '1969-12-31 23:59:59.123456789'),
+      (3, '1969-12-31 23:59:59.500000'), (4, '1970-01-01 00:00:00.500000'),
+      (5, '1969-12-31 23:59:59.999500'), (6, '1970-01-01 00:00:00.000500'),
+      (7, 'bad'), (8, NULL)) AS input(i, v) ORDER BY i`;
+  assert.deepEqual(await db.all(sql), [
+    { s: '1970-01-01T00:00:00', ms: '1970-01-01T00:00:00' },
+    { s: '1969-12-31T23:59:59', ms: '1969-12-31T23:59:59.123' },
+    { s: '1969-12-31T23:59:59', ms: '1969-12-31T23:59:59.500' },
+    { s: '1970-01-01T00:00:01', ms: '1970-01-01T00:00:00.500' },
+    { s: '1970-01-01T00:00:00', ms: '1969-12-31T23:59:59.999' },
+    { s: '1970-01-01T00:00:00', ms: '1970-01-01T00:00:00.001' },
+    { s: null, ms: null },
+    { s: null, ms: null },
+  ]);
+});

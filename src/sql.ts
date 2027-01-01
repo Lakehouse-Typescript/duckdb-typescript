@@ -124,11 +124,11 @@ export function normalizeSQL(sql: string): string {
   }
   if (sql.slice(last).includes('/*')) changes.push({ start: last, end: sql.length, value: '' });
   for (const [i, t] of all.entries()) {
-    // Some integer names parse as column names followed by a quoted alias.
+    // Some type names parse as column names followed by a quoted alias.
     // Spell a typed literal as CAST so all widths use the same conversion.
     const next = all[i + 1];
     if (next?.kind === 'string' && t.kind === 'word' && !['.', ':', 'AS', 'FROM', 'JOIN'].includes(all[i - 1]?.upper) &&
-        (integerAliases.has(t.upper) || /^(U?(TINYINT|SMALLINT|INT|INTEGER|BIGINT)|INT[248]|HUGEINT)$/.test(t.upper))) {
+        (integerAliases.has(t.upper) || /^(U?(TINYINT|SMALLINT|INT|INTEGER|BIGINT)|INT[248]|HUGEINT|TIMESTAMP_(S|MS|NS))$/.test(t.upper))) {
       changes.push({ ...t, value: 'CAST(' }, { start: next.end, end: next.end, value: ' AS ' + t.upper + ')' });
     }
     if (t.upper === 'ASOF') {
