@@ -164,3 +164,29 @@ test('a small sample reuses its bytes, larger samples stream and close every sou
   assert.deepEqual(await db.get("SELECT v FROM read_csv(?, sample_size=-1) WHERE body='last'", [path]), { v: '008' });
   assert.equal(closed, reads.length);
 });
+
+test('CSV schema sampling overlaps reads, closes the group and reports errors in input order', async t => {
+  const { db } = await fixture(t);
+  const files = Array.from({ length: 10 }, (_, i) => ({ path: 'raw/' + i + '.csv', size: 4, modified: 0 }));
+  const opened = new Set(), closed = new Set();
+  db.registerStore('s3://samples', {
+    async list() { return files; },
+    async info(path) { return files.find(file => file.path === path); },
+    async open(path) {
+      opened.add(path);
+      return {
+        size: 4,
+        async read() {
+          if (path === files[1].path) throw new Error('second sample');
+          await new Promise(resolve => setImmediate(resolve));
+          if (path === files[0].path) throw new Error('first sample');
+          return Buffer.from('a\n1\n');
+        },
+        async close() { closed.add(path); },
+      };
+    },
+  });
+  await assert.rejects(db.all("FROM read_csv('s3://samples/raw/*.csv')"), /first sample/);
+  assert.deepEqual(opened, new Set(files.slice(0, 4).map(file => file.path)));
+  assert.deepEqual(closed, opened);
+});

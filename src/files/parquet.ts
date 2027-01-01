@@ -2,7 +2,7 @@ import { DataType, Field, col, columnUdf, lit, type AnyFrame, type Expr, type Se
 import { Vector, castVector, isList, typeEquals } from 'datafusion-typescript/arrow';
 import { DFSchema, nodes } from 'datafusion-typescript/engine';
 import { DuckDBError } from '../errors.js';
-import { combineFiles, listInputs } from './file-list.js';
+import { combineFiles, listInputs, readSchemas } from './file-list.js';
 import { fold } from '../sql.js';
 
 function nested(type: DataType): boolean {
@@ -85,10 +85,7 @@ export async function scanParquet(ctx: SessionContext, paths: string[], byName: 
   const inputs = await listInputs(ctx, paths, 'Parquet', signal);
   const columns = new Map<string, Field>();
   const scans: { input: AnyFrame; path: string; names: Map<string, Field> }[] = [];
-  for (const { url, path } of inputs) {
-    signal.throwIfAborted();
-    const input = await ctx.readParquet(url);
-    signal.throwIfAborted();
+  for await (const [{ path }, input] of readSchemas(inputs, signal, file => ctx.readParquet(file.url))) {
     const names = checkNames(input.schema.fields, path);
     for (const [key, field] of names) {
       const prior = columns.get(key);

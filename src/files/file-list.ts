@@ -36,6 +36,23 @@ export interface FileInput {
   codec: FileCompression;
 }
 
+// Bound the number of open samples and wait for their cleanup before reporting
+// errors. Input order determines both the first error and the merged schema.
+export async function* readSchemas<T>(files: FileInput[], signal: AbortSignal,
+  read: (file: FileInput) => PromiseLike<T>) {
+  const width = 4;
+  for (let start = 0; start < files.length; start += width) {
+    signal.throwIfAborted();
+    const group = files.slice(start, start + width);
+    const results = await Promise.allSettled(group.map(async file => read(file)));
+    for (const [i, result] of results.entries()) {
+      signal.throwIfAborted();
+      if (result.status === 'rejected') throw result.reason;
+      yield [group[i], result.value] as const;
+    }
+  }
+}
+
 // DataFusion 0.1.0 escapes a literal hyphen outside a character class in Unicode regexes.
 // Express it as a one-character class, preserving ranges such as [0-9] and literal local paths.
 export function fileLocation(path: string): string {

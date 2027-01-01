@@ -3,7 +3,7 @@ import { DataType as D, Field, Schema, col, lit, type AnyFrame, type CsvReadOpti
 import { decompress, inferCsvSchema, readCsv } from 'datafusion-typescript/files';
 import { typeEquals } from 'datafusion-typescript/arrow';
 import { DuckDBError } from '../errors.js';
-import { chunks, combineFiles, listInputs, type FileInput } from './file-list.js';
+import { chunks, combineFiles, listInputs, readSchemas, type FileInput } from './file-list.js';
 import { fold } from '../sql.js';
 
 // Resolve the common type before decoding. Converting an integer back to
@@ -93,11 +93,11 @@ export async function scanCsv(ctx: SessionContext, paths: string[], options: Csv
   byName: boolean, filename: string | undefined, signal: AbortSignal): Promise<AnyFrame> {
   const inputs = await listInputs(ctx, paths, 'CSV', signal, options.compression);
   const columns = new Map<string, Field>(), schemas = new Map<string, Awaited<ReturnType<typeof infer>>>();
-  for (const file of inputs) {
-    const { url, path } = file;
-    if (schemas.has(url)) continue;
-    signal.throwIfAborted();
-    const inferred = await infer(file, options, signal), { fields } = inferred;
+  const unique = new Map<string, FileInput>();
+  for (const file of inputs) if (!unique.has(file.url)) unique.set(file.url, file);
+  const samples = readSchemas([...unique.values()], signal, file => infer(file, options, signal));
+  for await (const [{ url, path }, inferred] of samples) {
+    const { fields } = inferred;
     if (!fields.length) continue;
     for (const field of fields) {
       const key = fold(field.name);
