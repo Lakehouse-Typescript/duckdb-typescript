@@ -2,7 +2,7 @@
 
 Query JavaScript objects and Parquet, CSV, JSON or Arrow data with DuckDB-style SQL. Run a query from the Node.js API or the SQL shell. This independent TypeScript implementation uses [DataFusion](https://www.npmjs.com/package/datafusion-typescript) for query planning and columnar execution.
 
-Node.js 22.18+ · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/duckdb-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/duckdb-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.18+ · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/duckdb-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/duckdb-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -58,3 +58,15 @@ After `npm run build`, use `node dist/cli.js --help` for options or `node dist/c
 Try `node dist/cli.js -json -c "SELECT count(*) AS rows_seen FROM range(10)"`. Compare the count of `10` with the sum of `45` above. To keep the column names when moving the result into a DataFrame, follow the [query example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/independent-packages.md#keep-query-columns).
 
 [Iceberg and Delta Lake](GUIDE.md#query-iceberg-and-delta-lake) · [DuckLake and Paimon](GUIDE.md#join-ducklake-and-paimon-snapshots) · [SQL guide](GUIDE.md) · [Arrow exchange](GUIDE.md#exchange-arrow-data) · [Examples](examples) · [Development](GUIDE.md#development)
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `duckdb-ts` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/duckdb-ts" --version
+```

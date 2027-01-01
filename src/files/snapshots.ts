@@ -26,7 +26,7 @@ type PaimonType = string | {
   readonly key?: PaimonType;
   readonly value?: PaimonType;
 };
-interface PaimonField { readonly name: string; readonly type: PaimonType }
+export interface PaimonField { readonly name: string; readonly type: PaimonType }
 export interface PaimonSnapshot<R extends Record<string, unknown> = Record<string, unknown>> {
   readonly snapshotId: number;
   scan(options: {

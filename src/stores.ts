@@ -12,7 +12,7 @@ export function storeOrigin(url: string): string {
   return parsed.protocol + '//' + parsed.host;
 }
 
-interface ObjectMetadata {
+export interface ObjectMetadata {
   readonly contentLength: bigint | number | null;
   readonly lastModified?: string | null;
   isFile(): boolean;
