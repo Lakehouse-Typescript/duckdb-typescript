@@ -1,5 +1,5 @@
 export { Connection, DuckDB, DuckDB as DuckDBInstance, PreparedStatement, open, type QueryOptions } from './database.js';
-export { DuckDBError, type ErrorCode } from './errors.js';
+export { DuckDBError, type ErrorCode, isDuckDBError } from './errors.js';
 export type { DuckLakeSnapshot, PaimonSnapshot, PaimonField } from './files/snapshots.js';
 export type { Options } from './executor.js';
 export { openDalStore, type OpenDALReader, type StoreRegistration, type ObjectMetadata } from './stores.js';

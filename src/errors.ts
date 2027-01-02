@@ -30,3 +30,12 @@ export function asError(error: unknown): DuckDBError {
   if (error instanceof Error && error.name === 'AbortError') return new DuckDBError('INTERRUPTED', message, error);
   return new DuckDBError(error instanceof Error && 'errno' in error ? 'IO' : 'EXECUTION', message, error);
 }
+
+export function isDuckDBError<Value extends DuckDBError['code']>(
+  error: unknown, code: Value, ...others: Value[]
+): error is DuckDBError & { readonly code: Value };
+export function isDuckDBError(error: unknown, ...codes: DuckDBError['code'][]): error is DuckDBError;
+export function isDuckDBError(error: unknown, ...codes: DuckDBError['code'][]): error is DuckDBError {
+  return error instanceof DuckDBError &&
+    (codes.length === 0 || codes.includes(error.code));
+}

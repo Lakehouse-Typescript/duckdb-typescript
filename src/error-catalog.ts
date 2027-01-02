@@ -1,1 +1,1 @@
-export { DuckDBError, type ErrorCode } from './errors.js';
+export { DuckDBError, type ErrorCode, isDuckDBError } from './errors.js';
