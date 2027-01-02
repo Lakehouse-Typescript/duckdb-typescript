@@ -1,4 +1,4 @@
-# DuckDB TypeScript
+# DuckDB TypeScript - Query Parquet, CSV and JSON with SQL in Node.js
 
 Query JavaScript objects and Parquet, CSV, JSON or Arrow data with DuckDB-style SQL. Run a query from the Node.js API or the SQL shell. This independent TypeScript implementation uses [DataFusion](https://www.npmjs.com/package/datafusion-typescript) for query planning and columnar execution.
 

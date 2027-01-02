@@ -3,21 +3,12 @@ import { Parser } from 'datafusion-typescript/engine';
 import { DuckDBError } from '../errors.js';
 import type { Names } from '../names.js';
 import { fold, ident, transform, type Expr, type Ident, type Of, type Query, type Select } from '../sql.js';
+import { type Group, leftGroup } from './join-input.js';
 
 type Factor = Select['from'][number]['relation'];
-type Group = Select['from'][number];
 type Item = Select['items'][number];
 type Source = { id: Ident; fields: Map<string, string>; hidden: Set<string>; merged: Map<string, Expr> };
 type Key = { name: string; value: Expr };
-
-function leftGroup(group: Group): Group {
-  // Parentheses around the accumulated left side preserve all of its qualifiers.
-  while (group.relation.k === 'nested' && !group.relation.alias) {
-    const earlier = group.relation.table;
-    group = { relation: earlier.relation, joins: [...earlier.joins, ...group.joins] };
-  }
-  return group;
-}
 
 // Keep qualified columns on their original sides. The single public key
 // occupies its first position in * and can feed another USING in the chain.
